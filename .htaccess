@@ -39,7 +39,7 @@ DirectoryIndex index.html index.php
 
   # Bloquear acesso web direto à pasta interna de dados, segredos e ponte
   RewriteRule ^data(/|$) - [F,NC,L]
-  RewriteRule (^|/)(secrets\.(php|json)|users\.json|sessions\.json|state\.json|rate_limit\.json|notify_config\.json|reset_tokens\.json|\.env(\..*)?)$ - [F,NC,L]
+  RewriteRule (^|/)(secrets\.(php|json)|users\.json|sessions\.json|state\.json|rate_limit\.json|dav_locks\.json|notify_config\.json|reset_tokens\.json|\.env(\..*)?)$ - [F,NC,L]
   RewriteRule \.log$ - [F,NC,L]
 
   # Garantir roteamento do WebDAV para subcaminhos limpos /dav/... e /dav.php/...
@@ -55,7 +55,7 @@ DirectoryIndex index.html index.php
   RewriteRule . /index.html [L]
 </IfModule>
 
-<FilesMatch "(^\.|secrets\.php|secrets\.json|users\.json|sessions\.json|state\.json|rate_limit\.json|notify_config\.json|reset_tokens\.json|\.log)$">
+<FilesMatch "(^\.|secrets\.php|secrets\.json|users\.json|sessions\.json|state\.json|rate_limit\.json|dav_locks\.json|notify_config\.json|reset_tokens\.json|\.log)$">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>

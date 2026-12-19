@@ -22,6 +22,7 @@ define('BRIDGE_LOG_FILE', DATA_DIR . '/bridge.log');
 define('RESET_TOKENS_FILE', DATA_DIR . '/reset_tokens.json');
 define('NOTIFY_CONFIG_FILE', DATA_DIR . '/notify_config.json');
 define('RATE_LIMIT_FILE', DATA_DIR . '/rate_limit.json');
+define('DAV_LOCKS_FILE', DATA_DIR . '/dav_locks.json');
 
 function slx_secret($key, $envName = '') {
     static $cfg = null;
@@ -467,6 +468,115 @@ function is_parent_writable($user, $path) {
     return get_effective_path_mode($user, $parent) === 'rw';
 }
 
+function is_transient_office_temp_path($path) {
+    $base = strtolower(basename(normalize_rel_path($path)));
+    if ($base === '') return false;
+    if (strpos($base, '~$') === 0 || strpos($base, '.~') === 0) return true;
+    if (preg_match('/^(~wr|~wrl)/i', $base)) return true;
+    return (bool)preg_match('/\.(tmp|bak|wbk|asd|swp|swx|lck)$/i', $base);
+}
+
+function can_dav_write_delete_item($user, $path) {
+    if (is_path_allowed($user, $path, 'delete') && is_parent_writable($user, $path)) {
+        return true;
+    }
+    return is_transient_office_temp_path($path)
+        && is_path_allowed($user, $path, 'write')
+        && is_parent_writable($user, $path);
+}
+
+function slx_dav_locks_with_lock($callback) {
+    if (!is_dir(DATA_DIR)) @mkdir(DATA_DIR, 0750, true);
+    $fp = @fopen(DATA_DIR . '/dav_locks.lock', 'c');
+    if ($fp) @flock($fp, LOCK_EX);
+    try {
+        return $callback();
+    } finally {
+        if ($fp) {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
+        }
+    }
+}
+
+function slx_dav_lock_key($path) {
+    return strtolower(normalize_rel_path($path));
+}
+
+function dav_locks_get($path) {
+    return slx_dav_locks_with_lock(function () use ($path) {
+        $now = time();
+        $locks = read_json_file(DAV_LOCKS_FILE, []);
+        $dirty = false;
+        foreach ($locks as $k => $lv) {
+            if ((int)($lv['expires_at'] ?? 0) <= $now) {
+                unset($locks[$k]);
+                $dirty = true;
+            }
+        }
+        if ($dirty) write_json_file(DAV_LOCKS_FILE, $locks);
+        $key = slx_dav_lock_key($path);
+        return isset($locks[$key]) ? $locks[$key] : null;
+    });
+}
+
+function dav_locks_acquire($path, $user, $requestedToken = '', $ttl = 3600) {
+    return slx_dav_locks_with_lock(function () use ($path, $user, $requestedToken, $ttl) {
+        $now = time();
+        $locks = read_json_file(DAV_LOCKS_FILE, []);
+        $dirty = false;
+        foreach ($locks as $k => $lv) {
+            if ((int)($lv['expires_at'] ?? 0) <= $now) {
+                unset($locks[$k]);
+                $dirty = true;
+            }
+        }
+        $key = slx_dav_lock_key($path);
+        $uid = (string)($user['id'] ?? '');
+        $existing = $locks[$key] ?? null;
+        if ($existing && ($existing['user_id'] ?? '') !== $uid) {
+            if ($dirty) write_json_file(DAV_LOCKS_FILE, $locks);
+            return ['ok' => false, 'conflict' => true, 'lock' => $existing];
+        }
+        $tok = '';
+        if ($requestedToken !== '' && $existing && hash_equals((string)($existing['token'] ?? ''), $requestedToken)) {
+            $tok = $requestedToken;
+        } elseif ($existing && !empty($existing['token']) && ($existing['user_id'] ?? '') === $uid && $requestedToken === '') {
+            $tok = (string)$existing['token'];
+        } else {
+            $tok = ($requestedToken !== '') ? $requestedToken : ('opaquelocktoken:' . bin2hex(random_bytes(16)));
+        }
+        $entry = [
+            'path' => normalize_rel_path($path),
+            'token' => $tok,
+            'user_id' => $uid,
+            'owner' => (string)($user['email'] ?? ($user['name'] ?? 'ServLynx')),
+            'timeout' => (int)$ttl,
+            'expires_at' => $now + (int)$ttl
+        ];
+        $locks[$key] = $entry;
+        write_json_file(DAV_LOCKS_FILE, $locks);
+        return ['ok' => true, 'token' => $tok, 'lock' => $entry];
+    });
+}
+
+function dav_locks_release($path, $user, $token = '') {
+    return slx_dav_locks_with_lock(function () use ($path, $user, $token) {
+        $locks = read_json_file(DAV_LOCKS_FILE, []);
+        $key = slx_dav_lock_key($path);
+        if (!isset($locks[$key])) return true;
+        $cur = $locks[$key];
+        $uid = (string)($user['id'] ?? '');
+        $isAdmin = (($user['role'] ?? '') === 'admin') || is_master_admin_user($user);
+        if (!$isAdmin && ($cur['user_id'] ?? '') !== $uid && ($token === '' || !hash_equals((string)($cur['token'] ?? ''), $token))) {
+            return false;
+        }
+        unset($locks[$key]);
+        write_json_file(DAV_LOCKS_FILE, $locks);
+        return true;
+    });
+}
+
 function assert_path_allowed($user, $path, $requireMode = 'read') {
     $norm = normalize_rel_path($path);
     if (!is_path_allowed($user, $norm, $requireMode)) {
@@ -819,7 +929,7 @@ function fetch_qnap_file($path, $useCache = false, $forceRefresh = false) {
     ];
 }
 
-function serve_file_with_range($filePath, $mime, $filename, $inline = true, $cleanup = false) {
+function serve_file_with_range($filePath, $mime, $filename, $inline = true, $cleanup = false, $cacheControl = null) {
     $size = @filesize($filePath);
     if ($size === false) {
         http_response_code(404);
@@ -875,7 +985,15 @@ function serve_file_with_range($filePath, $mime, $filename, $inline = true, $cle
     header('Accept-Ranges: bytes');
     header('Content-Disposition: ' . $disp . '; filename="' . $safeFilename . '"');
     header('Content-Length: ' . $length);
-    header('Cache-Control: ' . (($inline && !$isUnsafeInline) ? 'private, max-age=300' : 'no-store'));
+    $mtime = @filemtime($filePath);
+    if ($mtime !== false) {
+        header('Last-Modified: ' . gmdate('D, d M Y H:i:s', (int)$mtime) . ' GMT');
+        header('ETag: "' . md5($filename . ':' . $mtime . ':' . $size) . '"');
+    }
+    $cc = ($cacheControl !== null)
+        ? $cacheControl
+        : (($inline && !$isUnsafeInline) ? 'private, max-age=300' : 'no-store');
+    header('Cache-Control: ' . $cc);
 
     if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'HEAD' || $length === 0) {
         if ($cleanup) @unlink($filePath);

@@ -253,7 +253,11 @@
   }
 
   function isTextExt(ext) {
-    return ['txt', 'log', 'md', 'json', 'xml', 'yml', 'yaml', 'ini', 'conf', 'js', 'ts', 'py', 'php', 'html', 'htm', 'css', 'sql', 'sh', 'bat', 'csv', 'env', 'htaccess'].includes((ext || '').toLowerCase());
+    return ['txt', 'log', 'md', 'json', 'xml', 'yml', 'yaml', 'ini', 'conf', 'js', 'ts', 'py', 'php', 'html', 'htm', 'css', 'sql', 'sh', 'bat', 'cmd', 'ps1', 'vbs', 'csv', 'env', 'htaccess'].includes((ext || '').toLowerCase());
+  }
+
+  function isDesktopEditableExt(ext) {
+    return ['doc', 'docx', 'odt', 'rtf', 'xls', 'xlsx', 'ods', 'ppt', 'pptx', 'odp', 'dwg', 'dxf', 'sldprt', 'sldasm', 'slddrw', 'eprt', 'easm', 'edrw', 'step', 'stp', 'stl', 'psd', 'ai', 'cdr'].includes((ext || '').toLowerCase());
   }
 
   function isImageExt(ext) {
@@ -1317,12 +1321,27 @@
               } catch (e) { toast(e.message, 'err'); }
             }
           }] : []),
+          { text: '💻 Editar no App do PC (Drive)', cls: 'btn-secondary', onClick: () => { closeModal(); openItemInLocalDrive(item); } },
           { text: 'Baixar', cls: 'btn-secondary', onClick: () => downloadItem(item) },
           { text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }
         ], true);
       } catch (err) {
         toast(err.message, 'err');
       }
+      return;
+    }
+    if (isDesktopEditableExt(ext)) {
+      const meta = getFileMeta(item);
+      showModal(`✏️ ${item.name}`, `
+        <p style="margin-top:0"><strong>${escapeHtml(meta.type)}</strong> • ${formatBytes(item.size)}</p>
+        <p style="color:var(--text-muted);font-size:13px;margin-bottom:0">
+          Para editar como se estivesse no seu computador (<strong>Ctrl+S salva direto no servidor sem baixar cópia</strong>), abra pelo Drive mapeado no Windows.
+        </p>
+      `, [
+        { text: '✏️ Abrir / Editar no PC (Drive)', cls: 'btn-primary', onClick: () => { closeModal(); openItemInLocalDrive(item); } },
+        { text: '⬇️ Baixar Cópia', cls: 'btn-secondary', onClick: () => { closeModal(); downloadItem(item); } },
+        { text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }
+      ]);
       return;
     }
     if (isArchiveFile(item)) {

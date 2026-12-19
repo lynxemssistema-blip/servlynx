@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Segoe+UI:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=1.0.16" />
+  <link rel="stylesheet" href="styles.css?v=1.0.17" />
 </head>
 <body>
   <!-- ==================== TELA DE LOGIN ==================== -->
@@ -132,7 +132,7 @@
 
       <div class="cmd-group">
         <button id="btnOpenItem" class="cmd-btn" type="button" title="Abrir, ver foto ou ouvir música sem baixar" disabled><span class="cmd-ico">👁️</span><span class="cmd-lbl">Abrir / Ver</span></button>
-        <button id="btnOpenLocalDrive" class="cmd-btn" type="button" title="Abrir direto pela letra do Drive no PC (Word, Excel, AutoCAD, PDF — sem baixar)" disabled><span class="cmd-ico">💻</span><span class="cmd-lbl">Abrir no PC (Drive)</span></button>
+        <button id="btnOpenLocalDrive" class="cmd-btn" type="button" title="Abrir e editar no programa do PC pelo Drive (Word, Excel, AutoCAD, SolidWorks — salva direto no servidor)" disabled><span class="cmd-ico">💻</span><span class="cmd-lbl">Editar no PC (Drive)</span></button>
         <button id="btnCut" class="cmd-btn" type="button" title="Recortar (Ctrl+X)" disabled><span class="cmd-ico">✂️</span><span class="cmd-lbl">Recortar</span></button>
         <button id="btnCopy" class="cmd-btn" type="button" title="Copiar (Ctrl+C)" disabled><span class="cmd-ico">📋</span><span class="cmd-lbl">Copiar</span></button>
         <button id="btnPaste" class="cmd-btn" type="button" title="Colar (Ctrl+V)" disabled><span class="cmd-ico">📌</span><span class="cmd-lbl">Colar</span></button>
@@ -552,7 +552,7 @@
   <!-- ==================== MENU DE CONTEXTO (BOTÃO DIREITO / MENU ⋮) ==================== -->
   <div id="contextMenu" class="context-menu hidden">
     <button class="ctx-item" data-ctx="open" type="button">📂 Abrir / Visualizar</button>
-    <button class="ctx-item" data-ctx="open-local" type="button">💻 Abrir no PC pelo Drive (sem baixar)</button>
+    <button class="ctx-item" data-ctx="open-local" type="button">✏️ Abrir / Editar no PC (Drive — salva no servidor)</button>
     <button class="ctx-item" data-ctx="open-tab" type="button">📑 Abrir em nova aba</button>
     <div class="ctx-sep"></div>
     <button class="ctx-item" data-ctx="download" type="button">⬇️ Baixar</button>
@@ -585,6 +585,6 @@
   <!-- ==================== TOASTS ==================== -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="app.js?v=1.0.16"></script>
+  <script src="app.js?v=1.0.17"></script>
 </body>
 </html>

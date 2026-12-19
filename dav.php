@@ -173,6 +173,29 @@ function dav_response_entry($relPath, $isDir, $size, $mtime, $name) {
         $mimeXml = '<D:getcontenttype>' . dav_xml_escape($mime) . '</D:getcontenttype>';
     }
 
+    $supportedLockXml = "<D:supportedlock>\n"
+        . "          <D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>\n"
+        . "          <D:lockentry><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>\n"
+        . "        </D:supportedlock>";
+
+    $lockDiscXml = '';
+    if (!$isDir) {
+        $actLock = dav_locks_get($relPath);
+        if (is_array($actLock) && !empty($actLock['token'])) {
+            $ownerEsc = dav_xml_escape($actLock['owner'] ?? 'ServLynx');
+            $tokEsc = dav_xml_escape($actLock['token']);
+            $remSec = max(60, (int)($actLock['expires_at'] ?? time()) - time());
+            $lockDiscXml = "\n        <D:lockdiscovery><D:activelock>\n"
+                . "          <D:locktype><D:write/></D:locktype>\n"
+                . "          <D:lockscope><D:exclusive/></D:lockscope>\n"
+                . "          <D:depth>0</D:depth>\n"
+                . "          <D:owner>{$ownerEsc}</D:owner>\n"
+                . "          <D:timeout>Second-{$remSec}</D:timeout>\n"
+                . "          <D:locktoken><D:href>{$tokEsc}</D:href></D:locktoken>\n"
+                . "        </D:activelock></D:lockdiscovery>";
+        }
+    }
+
     return "  <D:response>\n"
          . "    <D:href>{$href}</D:href>\n"
          . "    <D:propstat>\n"
@@ -183,7 +206,8 @@ function dav_response_entry($relPath, $isDir, $size, $mtime, $name) {
          . "        {$mimeXml}\n"
          . "        <D:getlastmodified>{$httpDate}</D:getlastmodified>\n"
          . "        <D:creationdate>{$isoDate}</D:creationdate>\n"
-         . "        <D:getetag>{$etag}</D:getetag>{$quotaXml}\n"
+         . "        <D:getetag>{$etag}</D:getetag>\n"
+         . "        {$supportedLockXml}{$lockDiscXml}{$quotaXml}\n"
          . "      </D:prop>\n"
          . "      <D:status>HTTP/1.1 200 OK</D:status>\n"
          . "    </D:propstat>\n"
@@ -354,6 +378,30 @@ if ($method === 'PROPFIND') {
     exit;
 }
 
+function dav_extract_if_tokens() {
+    $hdr = (string)($_SERVER['HTTP_IF'] ?? '');
+    if ($hdr === '') return [];
+    $out = [];
+    if (preg_match_all('/<(opaquelocktoken:[^>]+)>/i', $hdr, $m)) {
+        foreach ($m[1] as $tok) $out[] = trim($tok);
+    }
+    return $out;
+}
+
+function dav_assert_not_locked_by_other($path, $currentUser) {
+    $lock = dav_locks_get($path);
+    if (!$lock) return;
+    $uid = (string)($currentUser['id'] ?? '');
+    if (($lock['user_id'] ?? '') === $uid) return;
+    $ifToks = dav_extract_if_tokens();
+    foreach ($ifToks as $t) {
+        if (hash_equals((string)($lock['token'] ?? ''), $t)) return;
+    }
+    http_response_code(423);
+    header('Content-Type: text/plain; charset=utf-8');
+    exit('Arquivo em edicao por outro usuario (' . ($lock['owner'] ?? '') . ').');
+}
+
 if ($method === 'GET' || $method === 'HEAD') {
     if ($davPath === '/') {
         header('Content-Type: text/html; charset=utf-8');
@@ -381,19 +429,24 @@ if ($method === 'GET' || $method === 'HEAD') {
         http_response_code(404);
         exit('File error');
     }
-    serve_file_with_range($fetched['file'], $fetched['mime'], $fetched['filename'], true, !empty($fetched['cleanup']));
+    serve_file_with_range($fetched['file'], $fetched['mime'], $fetched['filename'], true, !empty($fetched['cleanup']), 'private, no-cache, must-revalidate');
 }
 
 if ($method === 'PUT') {
+    @set_time_limit(300);
     if ($davPath === '/' || !is_path_allowed($currentUser, $davPath, 'write')) {
         http_response_code(403);
         exit('Sem permissao de escrita nesta pasta.');
     }
+    dav_assert_not_locked_by_other($davPath, $currentUser);
     $segs = explode('/', ltrim($davPath, '/'));
     if (count($segs) < 2) {
         http_response_code(403);
         exit('Crie uma pasta dentro de um compartilhamento.');
     }
+    $existedEntry = dav_find_entry($currentUser, $davPath);
+    $existedBefore = !empty($existedEntry['exists']);
+
     $parent = normalize_rel_path(dirname($davPath));
     $filename = basename($davPath);
     $upId = 'up_' . bin2hex(random_bytes(8));
@@ -416,13 +469,13 @@ if ($method === 'PUT') {
             'path' => $parent,
             'name' => $filename,
             'content' => ''
-        ], 25);
+        ], 30);
     } else {
         $res = call_qnap_bridge('upload_pull', [
             'up_id' => $upId,
             'filename' => $filename,
             'target_path' => $parent
-        ], 55);
+        ], 110);
     }
 
     if (empty($res['ok'])) {
@@ -432,7 +485,7 @@ if ($method === 'PUT') {
     }
     invalidate_inline_cache($davPath);
     invalidate_dir_cache($parent);
-    http_response_code(201);
+    http_response_code($existedBefore ? 204 : 201);
     exit;
 }
 
@@ -468,12 +521,14 @@ if ($method === 'MKCOL') {
 }
 
 if ($method === 'DELETE') {
-    if ($davPath === '/' || !is_path_allowed($currentUser, $davPath, 'delete') || !is_parent_writable($currentUser, $davPath)) {
+    if ($davPath === '/' || !can_dav_write_delete_item($currentUser, $davPath)) {
         http_response_code(403);
         exit('Sem permissao para excluir este item.');
     }
+    dav_assert_not_locked_by_other($davPath, $currentUser);
     $res = call_qnap_bridge('delete', ['paths' => [$davPath]], 35);
     if (!empty($res['ok'])) {
+        dav_locks_release($davPath, $currentUser);
         invalidate_inline_cache($davPath);
         invalidate_dir_cache(dirname($davPath));
         invalidate_dir_cache($davPath);
@@ -494,8 +549,16 @@ if ($method === 'MOVE' || $method === 'COPY') {
         http_response_code(403);
         exit('Pasta contem subpastas com acesso restrito.');
     }
+    $srcParent = normalize_rel_path(dirname($davPath));
+    $dstParent = normalize_rel_path(dirname($destPath));
+    $isSameDirAtomicSwap = ($method === 'MOVE' && $srcParent === $dstParent && (is_transient_office_temp_path($davPath) || is_transient_office_temp_path($destPath)));
     if ($method === 'MOVE') {
-        if (!is_path_allowed($currentUser, $davPath, 'delete') || !is_parent_writable($currentUser, $davPath)) {
+        dav_assert_not_locked_by_other($davPath, $currentUser);
+        dav_assert_not_locked_by_other($destPath, $currentUser);
+        $canMoveSrc = $isSameDirAtomicSwap
+            ? (is_path_allowed($currentUser, $davPath, 'write') && is_parent_writable($currentUser, $davPath))
+            : (is_path_allowed($currentUser, $davPath, 'delete') && is_parent_writable($currentUser, $davPath));
+        if (!$canMoveSrc) {
             http_response_code(403);
             exit;
         }
@@ -505,8 +568,6 @@ if ($method === 'MOVE' || $method === 'COPY') {
             exit;
         }
     }
-    $srcParent = normalize_rel_path(dirname($davPath));
-    $dstParent = normalize_rel_path(dirname($destPath));
     $dstName = basename($destPath);
     $overwrite = strtoupper(trim((string)($_SERVER['HTTP_OVERWRITE'] ?? 'T'))) !== 'F';
     $destEntry = dav_find_entry($currentUser, $destPath);
@@ -518,7 +579,10 @@ if ($method === 'MOVE' || $method === 'COPY') {
             exit('Precondition Failed');
         }
         if ($davPath !== $destPath) {
-            if (!is_path_allowed($currentUser, $destPath, 'delete') || !is_parent_writable($currentUser, $destPath)) {
+            $canOverwriteDest = $isSameDirAtomicSwap
+                ? (is_path_allowed($currentUser, $destPath, 'write') && is_parent_writable($currentUser, $destPath))
+                : (is_path_allowed($currentUser, $destPath, 'delete') && is_parent_writable($currentUser, $destPath));
+            if (!$canOverwriteDest) {
                 http_response_code(403);
                 exit('Sem permissao para sobrescrever o destino.');
             }
@@ -567,8 +631,20 @@ if ($method === 'MOVE' || $method === 'COPY') {
 }
 
 if ($method === 'LOCK') {
-    $token = 'opaquelocktoken:' . bin2hex(random_bytes(16));
-    $href = dav_xml_escape(dav_href($davPath, false));
+    if ($davPath === '/' || !is_path_allowed($currentUser, $davPath, 'write')) {
+        http_response_code(403);
+        exit('Sem permissao de edicao para travar este arquivo.');
+    }
+    $ifToks = dav_extract_if_tokens();
+    $reqTok = $ifToks[0] ?? '';
+    $acq = dav_locks_acquire($davPath, $currentUser, $reqTok, 3600);
+    if (empty($acq['ok'])) {
+        http_response_code(423);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit('Arquivo travado em edicao por ' . ($acq['lock']['owner'] ?? 'outro usuario') . '.');
+    }
+    $token = $acq['token'];
+    $ownerEsc = dav_xml_escape($acq['lock']['owner'] ?? ($currentUser['email'] ?? 'ServLynx'));
     http_response_code(200);
     header('Content-Type: application/xml; charset=utf-8');
     header('Lock-Token: <' . $token . '>');
@@ -577,14 +653,20 @@ if ($method === 'LOCK') {
        . "  <D:locktype><D:write/></D:locktype>\n"
        . "  <D:lockscope><D:exclusive/></D:lockscope>\n"
        . "  <D:depth>0</D:depth>\n"
-       . "  <D:owner><D:href>{$href}</D:href></D:owner>\n"
-       . "  <D:timeout>Second-600</D:timeout>\n"
+       . "  <D:owner>{$ownerEsc}</D:owner>\n"
+       . "  <D:timeout>Second-3600</D:timeout>\n"
        . "  <D:locktoken><D:href>{$token}</D:href></D:locktoken>\n"
        . "</D:activelock></D:lockdiscovery></D:prop>\n";
     exit;
 }
 
 if ($method === 'UNLOCK') {
+    $rawTok = trim((string)($_SERVER['HTTP_LOCK_TOKEN'] ?? ''));
+    $tok = trim($rawTok, "<> \t\r\n");
+    if (!dav_locks_release($davPath, $currentUser, $tok)) {
+        http_response_code(403);
+        exit('Lock pertence a outro usuario.');
+    }
     http_response_code(204);
     exit;
 }
