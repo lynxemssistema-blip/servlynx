@@ -11,6 +11,11 @@ import json
 import time
 import shutil
 import zipfile
+import tarfile
+import gzip
+import stat
+import uuid
+import glob
 import mimetypes
 import subprocess
 import re
@@ -82,13 +87,13 @@ def safe_join(rel_path):
             clean.append(p)
     full = os.path.realpath(os.path.join(BASE_SHARE_DIR, *clean))
     base_real = os.path.realpath(BASE_SHARE_DIR)
-    if full != base_real and not full.startswith(base_real + "/"):
+    if full != base_real and not full.startswith(base_real + os.sep):
         raise ValueError("Caminho fora do volume permitido")
     if clean:
         share_real = os.path.realpath(os.path.join(BASE_SHARE_DIR, clean[0]))
-        if share_real != base_real and not share_real.startswith(base_real + "/"):
+        if share_real != base_real and not share_real.startswith(base_real + os.sep):
             raise ValueError("Compartilhamento fora do volume permitido")
-        if full != share_real and not full.startswith(share_real + "/"):
+        if full != share_real and not full.startswith(share_real + os.sep):
             raise ValueError("Caminho escapa da pasta raiz do compartilhamento")
     return full, "/" + "/".join([u_str(x) for x in clean])
 
@@ -388,6 +393,602 @@ def handle_delete(payload):
         else:
             os.remove(full)
     return {"ok": True}
+
+
+MAX_ARCHIVE_FILES = 25000
+MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def _decode_archive_name(raw_name):
+    if isinstance(raw_name, unicode):
+        return raw_name
+    s = str(raw_name)
+    for enc in ("utf-8", "cp850", "cp1252", "latin-1"):
+        try:
+            return s.decode(enc)
+        except Exception:
+            continue
+    return u_str(s)
+
+
+def _sanitize_archive_rel(raw_name):
+    txt = _decode_archive_name(raw_name).replace("\\", "/").strip("\x00")
+    if not txt or "\x00" in txt:
+        return None
+    if len(txt) >= 2 and txt[1] == ":" and txt[0].isalpha():
+        return None
+    parts = [p for p in txt.split("/") if p and p != "."]
+    if not parts:
+        return None
+    for p in parts:
+        if p == ".." or p.startswith(".slx_"):
+            return None
+    return parts
+
+
+def _archive_stem_name(filename_u):
+    low = filename_u.lower()
+    for suf in (".tar.gz", ".tar.bz2", ".tar.xz"):
+        if low.endswith(suf) and len(filename_u) > len(suf):
+            return filename_u[:-len(suf)]
+    stem, _ = os.path.splitext(filename_u)
+    return stem or filename_u
+
+
+def _archive_ext(filename_u):
+    low = filename_u.lower()
+    for suf in ("tar.gz", "tar.bz2", "tar.xz"):
+        if low.endswith("." + suf):
+            return suf
+    return os.path.splitext(low)[1].lstrip(".")
+
+
+def _find_archive_bin(names):
+    search_dirs = []
+    env_path = os.environ.get("PATH", "")
+    if env_path:
+        search_dirs.extend([d for d in env_path.split(":") if d])
+    search_dirs.extend([
+        "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin",
+        "/sbin", "/bin", "/opt/bin", "/opt/sbin",
+        "/mnt/ext/usr/bin", "/mnt/ext/usr/local/bin", "/mnt/ext/opt/bin"
+    ])
+    for pattern in ("/share/CACHEDEV1_DATA/.qpkg/*/bin", "/share/CACHEDEV1_DATA/.qpkg/*/sbin", "/share/CACHEDEV1_DATA/.qpkg/*/usr/bin"):
+        search_dirs.extend(glob.glob(pattern))
+    seen = set()
+    for n in names:
+        for d in search_dirs:
+            if not d or (d, n) in seen:
+                continue
+            seen.add((d, n))
+            cand = os.path.join(d, n)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def _check_disk_space_ok(path_b, needed_bytes):
+    try:
+        sv = os.statvfs(path_b)
+        avail = int(sv.f_bavail) * int(sv.f_frsize)
+        return avail >= (int(needed_bytes) + 64 * 1024 * 1024)
+    except Exception:
+        return True
+
+
+def _ensure_dir_safe(dir_b, root_real):
+    if not os.path.exists(dir_b):
+        os.makedirs(dir_b, 0o770)
+    real_d = os.path.realpath(dir_b)
+    if real_d != root_real and not real_d.startswith(root_real + os.sep):
+        raise ValueError("Destino fora da pasta permitida")
+    return real_d
+
+
+def _move_validated_stage(stage_b, dest_real, dest_norm, deny_set, overwrite):
+    files_moved = 0
+    dirs_created = 0
+    total_bytes = 0
+    for root, dirs, files in os.walk(stage_b, followlinks=False):
+        rel = os.path.relpath(root, stage_b)
+        rel_parts = [] if rel in (".", "") else _sanitize_archive_rel(u_str(rel))
+        if rel_parts is None:
+            raise ValueError("Caminho invalido dentro do arquivo compactado")
+        valid_dirs = []
+        for d in dirs:
+            sp = os.path.join(root, d)
+            if os.path.islink(sp):
+                continue
+            dp = _sanitize_archive_rel(u_str(d))
+            if not dp or len(dp) != 1:
+                continue
+            cand_norm = dest_norm.rstrip("/") + "/" + "/".join(rel_parts + dp)
+            if _is_rel_denied(cand_norm, deny_set):
+                continue
+            valid_dirs.append(d)
+            out_dir = os.path.join(dest_real, *[b_str(x) for x in (rel_parts + dp)])
+            if not os.path.exists(out_dir):
+                os.makedirs(out_dir, 0o770)
+                os.chmod(out_dir, 0o770)
+                dirs_created += 1
+            elif os.path.islink(out_dir) or not os.path.isdir(out_dir):
+                if overwrite:
+                    if os.path.islink(out_dir) or os.path.isfile(out_dir):
+                        os.remove(out_dir)
+                    os.makedirs(out_dir, 0o770)
+                    dirs_created += 1
+        dirs[:] = valid_dirs
+
+        for fn in files:
+            sp = os.path.join(root, fn)
+            if os.path.islink(sp):
+                continue
+            fp_parts = _sanitize_archive_rel(u_str(fn))
+            if not fp_parts or len(fp_parts) != 1:
+                continue
+            cand_norm = dest_norm.rstrip("/") + "/" + "/".join(rel_parts + fp_parts)
+            if _is_rel_denied(cand_norm, deny_set):
+                continue
+            parent_b = dest_real if not rel_parts else os.path.join(dest_real, *[b_str(x) for x in rel_parts])
+            _ensure_dir_safe(parent_b, dest_real)
+            out_file = os.path.join(parent_b, b_str(fp_parts[0]))
+            if os.path.exists(out_file) or os.path.islink(out_file):
+                if not overwrite:
+                    continue
+                if os.path.isdir(out_file) and not os.path.islink(out_file):
+                    shutil.rmtree(out_file)
+                else:
+                    os.remove(out_file)
+            fsize = os.path.getsize(sp)
+            files_moved += 1
+            total_bytes += fsize
+            if files_moved > MAX_ARCHIVE_FILES or total_bytes > MAX_ARCHIVE_BYTES:
+                raise ValueError("Arquivo compactado excede o limite de seguranca (%d arquivos / 4 GB)" % MAX_ARCHIVE_FILES)
+            shutil.move(sp, out_file)
+            try:
+                os.chmod(out_file, 0o664)
+            except Exception:
+                pass
+    return files_moved, dirs_created, total_bytes
+
+
+def handle_compress_archive(payload):
+    sources = payload.get("sources") or []
+    if not isinstance(sources, list) or not sources:
+        return {"ok": False, "error": "Nenhum arquivo ou pasta selecionado"}
+    dest_dir_full, dest_dir_norm = safe_join(payload.get("dest_dir", "/"))
+    if dest_dir_norm == "/" or not os.path.isdir(dest_dir_full):
+        return {"ok": False, "error": "Pasta de destino invalida para compactacao"}
+    deny_set = _normalize_deny_paths(payload.get("deny_paths"))
+    if _is_rel_denied(dest_dir_norm, deny_set):
+        return {"ok": False, "error": "Pasta de destino com acesso restrito"}
+
+    fmt = str(payload.get("format") or "zip").lower().strip()
+    if fmt not in ("zip", "tar.gz", "tgz", "7z"):
+        fmt = "zip"
+    if fmt == "tgz":
+        fmt = "tar.gz"
+
+    raw_name = u_str(payload.get("archive_name") or "").strip()
+    raw_name = re.sub(r'[\\/:*?"<>|]+', '_', raw_name)
+    if not raw_name or raw_name in (".", ".."):
+        return {"ok": False, "error": "Nome do arquivo compactado invalido"}
+
+    ext_suffix = ".tar.gz" if fmt == "tar.gz" else ("." + fmt)
+    if not raw_name.lower().endswith(ext_suffix) and not (fmt == "tar.gz" and raw_name.lower().endswith(".tgz")):
+        raw_name = raw_name + ext_suffix
+
+    out_rel = dest_dir_norm.rstrip("/") + "/" + raw_name
+    out_full, out_norm = safe_join(out_rel)
+    if _is_rel_denied(out_norm, deny_set):
+        return {"ok": False, "error": "Destino com acesso restrito"}
+
+    overwrite = bool(payload.get("overwrite"))
+    if os.path.exists(out_full):
+        if os.path.isdir(out_full):
+            return {"ok": False, "error": "Ja existe uma pasta com esse nome no destino"}
+        if not overwrite:
+            return {"ok": False, "error": "Ja existe um arquivo com o nome '%s'" % raw_name}
+
+    src_list = []
+    for s in sources:
+        sf, sn = safe_join(s)
+        if sn == "/" or not os.path.exists(sf):
+            return {"ok": False, "error": "Item nao encontrado: " + u_str(s)}
+        if _has_denied_descendant(sn, deny_set) or _is_rel_denied(sn, deny_set):
+            return {"ok": False, "error": "O item contem subpastas com acesso restrito"}
+        src_list.append((sf, sn))
+
+    tmp_path = os.path.join(dest_dir_full, b_str(".slx_tmp_" + uuid.uuid4().hex[:10] + ext_suffix))
+    files_added = 0
+    total_raw_bytes = 0
+    try:
+        if fmt == "7z":
+            bin_7z = _find_archive_bin(["7za", "7z", "7zz"])
+            if not bin_7z:
+                return {"ok": False, "needs_gateway_fallback": True, "error": "Compactador 7z nao encontrado no QNAP"}
+            common_parent = os.path.dirname(src_list[0][0])
+            for sf, _ in src_list:
+                if os.path.dirname(sf) != common_parent:
+                    common_parent = None
+                    break
+            if not common_parent:
+                return {"ok": False, "error": "Todos os itens devem estar na mesma pasta base"}
+            rel_names = [os.path.basename(sf) for sf, _ in src_list]
+            p = subprocess.Popen(
+                [bin_7z, "a", "-t7z", "-y", tmp_path] + rel_names,
+                cwd=common_parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            _, err = p.communicate()
+            if p.returncode != 0 or not os.path.isfile(tmp_path):
+                return {"ok": False, "error": "Falha ao compactar em 7z: " + err.decode("utf-8", "replace")}
+            files_added = len(src_list)
+        elif fmt == "zip":
+            zf = zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True)
+            try:
+                for sf, sn in src_list:
+                    base_name = os.path.basename(sf)
+                    if os.path.isfile(sf) and not os.path.islink(sf):
+                        if os.path.realpath(sf) == os.path.realpath(out_full):
+                            continue
+                        zf.write(sf, base_name)
+                        files_added += 1
+                        total_raw_bytes += os.path.getsize(sf)
+                    elif os.path.isdir(sf):
+                        zf.writestr(base_name + "/", "")
+                        for root, dirs, files in os.walk(sf, followlinks=False):
+                            dirs[:] = [
+                                d for d in dirs
+                                if not d.startswith(".slx_tmp_") and not d.startswith(".slx_stage_")
+                                and d not in HIDDEN_SYSTEM_NAMES and not os.path.islink(os.path.join(root, d))
+                            ]
+                            rel_root = os.path.relpath(root, os.path.dirname(sf))
+                            for d in dirs:
+                                zf.writestr(os.path.join(rel_root, d).replace("\\", "/") + "/", "")
+                            for fn in files:
+                                if fn.startswith(".slx_tmp_"):
+                                    continue
+                                fp = os.path.join(root, fn)
+                                if os.path.islink(fp):
+                                    continue
+                                if os.path.realpath(fp) == os.path.realpath(out_full):
+                                    continue
+                                arc = os.path.join(rel_root, fn).replace("\\", "/")
+                                zf.write(fp, arc)
+                                files_added += 1
+                                try:
+                                    total_raw_bytes += os.path.getsize(fp)
+                                except Exception:
+                                    pass
+                                if files_added > MAX_ARCHIVE_FILES:
+                                    raise ValueError("Limite maximo de %d arquivos excedido" % MAX_ARCHIVE_FILES)
+            finally:
+                zf.close()
+        else:
+            tf = tarfile.open(tmp_path, "w:gz")
+            try:
+                for sf, sn in src_list:
+                    base_name = os.path.basename(sf)
+                    if os.path.isfile(sf) and not os.path.islink(sf):
+                        if os.path.realpath(sf) == os.path.realpath(out_full):
+                            continue
+                        tf.add(sf, arcname=base_name, recursive=False)
+                        files_added += 1
+                    elif os.path.isdir(sf):
+                        for root, dirs, files in os.walk(sf, followlinks=False):
+                            dirs[:] = [
+                                d for d in dirs
+                                if not d.startswith(".slx_tmp_") and not d.startswith(".slx_stage_")
+                                and d not in HIDDEN_SYSTEM_NAMES and not os.path.islink(os.path.join(root, d))
+                            ]
+                            rel_root = os.path.relpath(root, os.path.dirname(sf))
+                            tf.add(root, arcname=rel_root.replace("\\", "/"), recursive=False)
+                            for fn in files:
+                                if fn.startswith(".slx_tmp_"):
+                                    continue
+                                fp = os.path.join(root, fn)
+                                if os.path.islink(fp) or os.path.realpath(fp) == os.path.realpath(out_full):
+                                    continue
+                                arc = os.path.join(rel_root, fn).replace("\\", "/")
+                                tf.add(fp, arcname=arc, recursive=False)
+                                files_added += 1
+                                if files_added > MAX_ARCHIVE_FILES:
+                                    raise ValueError("Limite maximo de %d arquivos excedido" % MAX_ARCHIVE_FILES)
+            finally:
+                tf.close()
+
+        if files_added == 0:
+            raise ValueError("Nenhum arquivo encontrado para compactar")
+        try:
+            os.chmod(tmp_path, 0o664)
+        except Exception:
+            pass
+        if os.path.exists(out_full):
+            os.remove(out_full)
+        os.rename(tmp_path, out_full)
+        final_size = os.path.getsize(out_full)
+        return {
+            "ok": True,
+            "mode": "qnap_native",
+            "path": out_norm,
+            "name": raw_name,
+            "size": int(final_size),
+            "size_human": human_size(final_size),
+            "files_count": files_added
+        }
+    except Exception as exc:
+        return {"ok": False, "error": u_str(str(exc))}
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def handle_extract_archive(payload):
+    arch_full, arch_norm = safe_join(payload.get("path", ""))
+    if arch_norm == "/" or not os.path.isfile(arch_full):
+        return {"ok": False, "error": "Arquivo compactado nao encontrado"}
+
+    deny_set = _normalize_deny_paths(payload.get("deny_paths"))
+    if _is_rel_denied(arch_norm, deny_set):
+        return {"ok": False, "error": "Acesso negado ao arquivo selecionado"}
+
+    mode = str(payload.get("mode") or "subfolder").lower().strip()
+    if mode not in ("subfolder", "here"):
+        mode = "subfolder"
+    overwrite = bool(payload.get("overwrite", True))
+
+    arch_name = u_str(os.path.basename(arch_full))
+    ext = _archive_ext(arch_name)
+    default_parent_norm = "/" + "/".join([x for x in arch_norm.strip("/").split("/")[:-1]])
+    req_dest = payload.get("dest_dir") or default_parent_norm
+    base_dest_full, base_dest_norm = safe_join(req_dest)
+    if base_dest_norm == "/" or not os.path.isdir(base_dest_full):
+        return {"ok": False, "error": "Pasta de destino invalida"}
+    if _is_rel_denied(base_dest_norm, deny_set):
+        return {"ok": False, "error": "Pasta de destino com acesso restrito"}
+
+    if mode == "subfolder":
+        sub_name = u_str(payload.get("subfolder_name") or _archive_stem_name(arch_name)).strip()
+        sub_name = re.sub(r'[\\/:*?"<>|]+', '_', sub_name)
+        if not sub_name or sub_name in (".", ".."):
+            return {"ok": False, "error": "Nome de subpasta invalido"}
+        target_rel = base_dest_norm.rstrip("/") + "/" + sub_name
+        target_full, target_norm = safe_join(target_rel)
+        if _is_rel_denied(target_norm, deny_set) or _has_denied_descendant(target_norm, deny_set):
+            return {"ok": False, "error": "Destino com acesso restrito"}
+        if not os.path.exists(target_full):
+            os.makedirs(target_full, 0o770)
+            os.chmod(target_full, 0o770)
+        elif not os.path.isdir(target_full):
+            return {"ok": False, "error": "Ja existe um arquivo com o mesmo nome da subpasta destino"}
+    else:
+        target_full = base_dest_full
+        target_norm = base_dest_norm
+        if _has_denied_descendant(target_norm, deny_set):
+            return {"ok": False, "error": "A pasta de destino contem subpastas com acesso restrito"}
+
+    target_real = os.path.realpath(target_full)
+    if not _check_disk_space_ok(target_real, os.path.getsize(arch_full)):
+        return {"ok": False, "error": "Espaco em disco insuficiente no QNAP"}
+
+    files_extracted = 0
+    dirs_created = 0
+    total_bytes = 0
+    stage_dir = None
+
+    try:
+        if ext == "zip":
+            try:
+                zf = zipfile.ZipFile(arch_full, "r")
+                infos = zf.infolist()
+                declared_bytes = sum([max(0, int(zi.file_size)) for zi in infos])
+                if len(infos) > MAX_ARCHIVE_FILES or declared_bytes > MAX_ARCHIVE_BYTES:
+                    zf.close()
+                    return {"ok": False, "error": "Arquivo ZIP excede limite de seguranca"}
+                if not _check_disk_space_ok(target_real, declared_bytes):
+                    zf.close()
+                    return {"ok": False, "error": "Espaco em disco insuficiente no QNAP"}
+                for zi in infos:
+                    if ((zi.external_attr >> 16) & 0o170000) == 0o120000:
+                        continue
+                    parts = _sanitize_archive_rel(zi.filename)
+                    if not parts:
+                        continue
+                    rel_norm = target_norm.rstrip("/") + "/" + "/".join(parts)
+                    if _is_rel_denied(rel_norm, deny_set):
+                        continue
+                    is_dir = zi.filename.replace("\\", "/").endswith("/")
+                    b_parts = [b_str(x) for x in parts]
+                    if is_dir:
+                        out_d = os.path.join(target_real, *b_parts)
+                        if not os.path.exists(out_d):
+                            os.makedirs(out_d, 0o770)
+                            os.chmod(out_d, 0o770)
+                            dirs_created += 1
+                        _ensure_dir_safe(out_d, target_real)
+                    else:
+                        parent_d = target_real if len(b_parts) == 1 else os.path.join(target_real, *b_parts[:-1])
+                        if not os.path.exists(parent_d):
+                            os.makedirs(parent_d, 0o770)
+                            dirs_created += 1
+                        parent_real = _ensure_dir_safe(parent_d, target_real)
+                        out_f = os.path.join(parent_real, b_parts[-1])
+                        if os.path.exists(out_f) and not overwrite:
+                            continue
+                        total_bytes += int(zi.file_size)
+                        files_extracted += 1
+                        if files_extracted > MAX_ARCHIVE_FILES or total_bytes > MAX_ARCHIVE_BYTES:
+                            raise ValueError("Limite de seguranca excedido ao extrair")
+                        with zf.open(zi, "r") as src_f, open(out_f, "wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f, 65536)
+                        try:
+                            os.chmod(out_f, 0o664)
+                        except Exception:
+                            pass
+                zf.close()
+                return {
+                    "ok": True,
+                    "mode": "qnap_native",
+                    "dest": target_norm,
+                    "extracted_files": files_extracted,
+                    "dirs_created": dirs_created,
+                    "size": total_bytes
+                }
+            except NotImplementedError:
+                pass
+            except RuntimeError as rerr:
+                if "encrypted" in str(rerr).lower():
+                    return {"ok": False, "error": "Arquivo ZIP protegido por senha nao e suportado"}
+                pass
+
+        if ext in ("tar", "tar.gz", "tgz", "tar.bz2", "tbz2"):
+            rmode = "r:gz" if ext in ("tar.gz", "tgz") else ("r:bz2" if ext in ("tar.bz2", "tbz2") else "r:")
+            tf = tarfile.open(arch_full, rmode)
+            try:
+                members = tf.getmembers()
+                if len(members) > MAX_ARCHIVE_FILES:
+                    return {"ok": False, "error": "Arquivo TAR excede limite de arquivos"}
+                for ti in members:
+                    if ti.issym() or ti.islnk() or ti.isdev() or ti.ischr() or ti.isfifo():
+                        continue
+                    parts = _sanitize_archive_rel(ti.name)
+                    if not parts:
+                        continue
+                    rel_norm = target_norm.rstrip("/") + "/" + "/".join(parts)
+                    if _is_rel_denied(rel_norm, deny_set):
+                        continue
+                    b_parts = [b_str(x) for x in parts]
+                    if ti.isdir():
+                        out_d = os.path.join(target_real, *b_parts)
+                        if not os.path.exists(out_d):
+                            os.makedirs(out_d, 0o770)
+                            os.chmod(out_d, 0o770)
+                            dirs_created += 1
+                        _ensure_dir_safe(out_d, target_real)
+                    elif ti.isreg():
+                        parent_d = target_real if len(b_parts) == 1 else os.path.join(target_real, *b_parts[:-1])
+                        if not os.path.exists(parent_d):
+                            os.makedirs(parent_d, 0o770)
+                            dirs_created += 1
+                        parent_real = _ensure_dir_safe(parent_d, target_real)
+                        out_f = os.path.join(parent_real, b_parts[-1])
+                        if os.path.exists(out_f) and not overwrite:
+                            continue
+                        total_bytes += int(ti.size)
+                        files_extracted += 1
+                        if files_extracted > MAX_ARCHIVE_FILES or total_bytes > MAX_ARCHIVE_BYTES:
+                            raise ValueError("Limite de seguranca excedido ao extrair")
+                        src_f = tf.extractfile(ti)
+                        if src_f is not None:
+                            with open(out_f, "wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, 65536)
+                            src_f.close()
+                            try:
+                                os.chmod(out_f, 0o664)
+                            except Exception:
+                                pass
+                return {
+                    "ok": True,
+                    "mode": "qnap_native",
+                    "dest": target_norm,
+                    "extracted_files": files_extracted,
+                    "dirs_created": dirs_created,
+                    "size": total_bytes
+                }
+            finally:
+                tf.close()
+
+        if ext == "gz":
+            out_name = _archive_stem_name(arch_name)
+            parts = _sanitize_archive_rel(out_name)
+            if not parts or len(parts) != 1:
+                return {"ok": False, "error": "Nome de saida invalido"}
+            out_f = os.path.join(target_real, b_str(parts[0]))
+            if os.path.exists(out_f) and not overwrite:
+                return {"ok": False, "error": "O arquivo '%s' ja existe no destino" % parts[0]}
+            with gzip.open(arch_full, "rb") as gf, open(out_f, "wb") as df:
+                while True:
+                    chunk = gf.read(65536)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_ARCHIVE_BYTES:
+                        raise ValueError("Limite de tamanho excedido ao extrair")
+                    df.write(chunk)
+            try:
+                os.chmod(out_f, 0o664)
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "mode": "qnap_native",
+                "dest": target_norm,
+                "extracted_files": 1,
+                "dirs_created": 0,
+                "size": total_bytes
+            }
+
+        # Binarios nativos para .rar, .7z, .tar.xz, .xz ou fallback de zip
+        stage_dir = os.path.join(target_real, b_str(".slx_stage_" + uuid.uuid4().hex[:10]))
+        os.makedirs(stage_dir, 0o700)
+        cmd = None
+        if ext == "rar":
+            unrar_bin = _find_archive_bin(["unrar", "rar"])
+            sevenz_bin = _find_archive_bin(["7z", "7za", "7zz"])
+            bsdtar_bin = _find_archive_bin(["bsdtar"])
+            if unrar_bin:
+                cmd = [unrar_bin, "x", "-o+", "-idq", "-y", "-p-", arch_full, stage_dir + "/"]
+            elif sevenz_bin:
+                cmd = [sevenz_bin, "x", "-y", "-p-", "-o" + stage_dir, arch_full]
+            elif bsdtar_bin:
+                cmd = [bsdtar_bin, "-xf", arch_full, "-C", stage_dir]
+        elif ext in ("7z", "bz2", "xz", "tar.xz", "txz"):
+            sevenz_bin = _find_archive_bin(["7z", "7za", "7zz"])
+            tar_bin = _find_archive_bin(["tar", "bsdtar"])
+            if ext in ("tar.xz", "txz") and tar_bin:
+                cmd = [tar_bin, "-xf", arch_full, "-C", stage_dir]
+            elif sevenz_bin:
+                cmd = [sevenz_bin, "x", "-y", "-p-", "-o" + stage_dir, arch_full]
+        elif ext == "zip":
+            unzip_bin = _find_archive_bin(["unzip"])
+            sevenz_bin = _find_archive_bin(["7z", "7za", "7zz"])
+            if unzip_bin:
+                cmd = [unzip_bin, "-q", "-o", "-P", "", arch_full, "-d", stage_dir]
+            elif sevenz_bin:
+                cmd = [sevenz_bin, "x", "-y", "-p-", "-o" + stage_dir, arch_full]
+
+        if not cmd:
+            return {
+                "ok": False,
+                "needs_gateway_fallback": True,
+                "error": "Utilitario para extrair .%s nao encontrado no QNAP" % ext
+            }
+
+        rc, out, err = run_cmd(cmd)
+        if rc != 0:
+            msg = (err or out or "Erro ao extrair arquivo").strip()
+            return {"ok": False, "error": "Falha ao extrair (.%s): %s" % (ext, msg[:240])}
+
+        files_moved, dirs_new, bytes_moved = _move_validated_stage(stage_dir, target_real, target_norm, deny_set, overwrite)
+        return {
+            "ok": True,
+            "mode": "qnap_native",
+            "dest": target_norm,
+            "extracted_files": files_moved,
+            "dirs_created": dirs_new,
+            "size": bytes_moved
+        }
+    except Exception as exc:
+        return {"ok": False, "error": u_str(str(exc))}
+    finally:
+        if stage_dir and os.path.exists(stage_dir):
+            try:
+                shutil.rmtree(stage_dir)
+            except Exception:
+                pass
 
 
 def handle_read_text(payload):
@@ -1190,6 +1791,10 @@ def dispatch_task(task):
             return handle_search(payload)
         if action == "properties":
             return handle_properties(payload)
+        if action == "compress_archive":
+            return handle_compress_archive(payload)
+        if action == "extract_archive":
+            return handle_extract_archive(payload)
         if action == "upload_pull":
             return handle_upload_pull(payload)
         if action == "download_push":

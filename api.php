@@ -1364,6 +1364,161 @@ if ($route === 'delete' && $method === 'POST') {
     json_out($res, !empty($res['ok']) ? 200 : 400);
 }
 
+if ($route === 'compress' && $method === 'POST') {
+    @set_time_limit(300);
+    $body = get_json_body();
+    $sources = $body['sources'] ?? [];
+    if (!is_array($sources) || count($sources) === 0) {
+        json_out(['ok' => false, 'error' => 'Selecione ao menos um arquivo ou pasta para compactar.'], 400);
+    }
+
+    $rawDest = trim((string)($body['dest_dir'] ?? ''));
+    if ($rawDest === '') {
+        $rawDest = normalize_rel_path(dirname(normalize_rel_path($sources[0])));
+    }
+    $destDir = assert_path_allowed($currentUser, $rawDest, 'write');
+    if ($destDir === '/') {
+        json_out(['ok' => false, 'error' => 'Abra uma pasta compartilhada antes de compactar arquivos.'], 400);
+    }
+
+    $format = strtolower(trim((string)($body['format'] ?? 'zip')));
+    if (!in_array($format, ['zip', 'tar.gz', 'tgz', '7z'], true)) {
+        $format = 'zip';
+    }
+    if ($format === 'tgz') $format = 'tar.gz';
+
+    $rawName = trim((string)($body['archive_name'] ?? ''));
+    if ($rawName === '') {
+        $baseFirst = basename(normalize_rel_path($sources[0]));
+        $rawName = (count($sources) === 1) ? $baseFirst : 'arquivos_compactados';
+    }
+    $rawName = trim((string)preg_replace('/[\/\\\\:*?"<>|]+/', '_', $rawName));
+    if ($rawName === '' || $rawName === '.' || $rawName === '..') {
+        json_out(['ok' => false, 'error' => 'Nome do arquivo compactado invalido.'], 400);
+    }
+    $extSuffix = ($format === 'tar.gz') ? '.tar.gz' : ('.' . $format);
+    if (substr(strtolower($rawName), -strlen($extSuffix)) !== $extSuffix && !($format === 'tar.gz' && substr(strtolower($rawName), -4) === '.tgz')) {
+        $rawName .= $extSuffix;
+    }
+
+    $outRel = rtrim($destDir, '/') . '/' . $rawName;
+    assert_path_allowed($currentUser, $outRel, 'write');
+    if (user_has_denied_descendant($currentUser, $outRel)) {
+        json_out(['ok' => false, 'error' => 'Destino com acesso restrito.'], 403);
+    }
+
+    $cleanSources = [];
+    foreach ($sources as $s) {
+        $normS = assert_path_allowed($currentUser, $s, 'read');
+        if ($normS === '/') {
+            json_out(['ok' => false, 'error' => 'Nao e permitido compactar a raiz inteira.'], 403);
+        }
+        if (user_has_denied_descendant($currentUser, $normS)) {
+            json_out(['ok' => false, 'error' => "O item '$normS' contem subpastas com acesso restrito."], 403);
+        }
+        $cleanSources[] = $normS;
+    }
+
+    $overwrite = !empty($body['overwrite']);
+    $denyList = get_user_denied_descendants($currentUser, '/');
+    $res = call_qnap_bridge('compress_archive', [
+        'sources' => $cleanSources,
+        'dest_dir' => $destDir,
+        'archive_name' => $rawName,
+        'format' => $format,
+        'overwrite' => $overwrite,
+        'deny_paths' => $denyList
+    ], 110);
+
+    if (!empty($res['ok'])) {
+        invalidate_dir_cache($destDir);
+        invalidate_inline_cache($outRel);
+        json_out($res);
+    }
+
+    $errStr = (string)($res['error'] ?? '');
+    if (strpos($errStr, 'Acao nao suportada') !== false || !empty($res['needs_gateway_fallback'])) {
+        if ($format === '7z') {
+            json_out(['ok' => false, 'error' => 'Compactacao .7z requer o agente QNAP atualizado; selecione .zip ou .tar.gz.'], 422);
+        }
+        $fb = slx_gateway_compress_fallback($cleanSources, $destDir, $rawName, $format, $overwrite, $denyList);
+        $code = (int)($fb['code'] ?? (!empty($fb['ok']) ? 200 : 400));
+        unset($fb['code']);
+        json_out($fb, $code);
+    }
+
+    json_out($res, 400);
+}
+
+if ($route === 'extract' && $method === 'POST') {
+    @set_time_limit(300);
+    $body = get_json_body();
+    $archivePath = assert_path_allowed($currentUser, $body['path'] ?? '', 'read');
+    if ($archivePath === '/' || !$archivePath) {
+        json_out(['ok' => false, 'error' => 'Informe um arquivo compactado valido.'], 400);
+    }
+
+    $archName = basename($archivePath);
+    $ext = slx_archive_ext($archName);
+    if (!in_array($ext, ['zip', 'rar', '7z', 'tar', 'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'tar.xz', 'txz', 'gz', 'bz2', 'xz'], true)) {
+        json_out(['ok' => false, 'error' => 'Formato de arquivo compactado nao suportado para extracao.'], 400);
+    }
+
+    $mode = strtolower(trim((string)($body['mode'] ?? 'subfolder')));
+    if (!in_array($mode, ['subfolder', 'here'], true)) $mode = 'subfolder';
+    $overwrite = array_key_exists('overwrite', $body) ? (bool)$body['overwrite'] : true;
+
+    $rawDest = trim((string)($body['dest_dir'] ?? ''));
+    if ($rawDest === '') {
+        $rawDest = normalize_rel_path(dirname($archivePath));
+    }
+    $baseDest = assert_path_allowed($currentUser, $rawDest, 'write');
+    if ($baseDest === '/') {
+        json_out(['ok' => false, 'error' => 'Selecione uma pasta compartilhada para descompactar.'], 400);
+    }
+
+    $subName = '';
+    $targetCheckDir = $baseDest;
+    if ($mode === 'subfolder') {
+        $subName = trim((string)($body['subfolder_name'] ?? slx_archive_stem($archName)));
+        $subName = trim((string)preg_replace('/[\/\\\\:*?"<>|]+/', '_', $subName));
+        if ($subName === '' || $subName === '.' || $subName === '..') {
+            json_out(['ok' => false, 'error' => 'Nome de subpasta de destino invalido.'], 400);
+        }
+        $targetCheckDir = rtrim($baseDest, '/') . '/' . $subName;
+        assert_path_allowed($currentUser, $targetCheckDir, 'write');
+    }
+    if (user_has_denied_descendant($currentUser, $targetCheckDir)) {
+        json_out(['ok' => false, 'error' => "A pasta de destino '$targetCheckDir' contem subpastas com acesso restrito."], 403);
+    }
+
+    $denyList = get_user_denied_descendants($currentUser, '/');
+    $res = call_qnap_bridge('extract_archive', [
+        'path' => $archivePath,
+        'dest_dir' => $baseDest,
+        'mode' => $mode,
+        'subfolder_name' => $subName,
+        'overwrite' => $overwrite,
+        'deny_paths' => $denyList
+    ], 110);
+
+    if (!empty($res['ok'])) {
+        invalidate_dir_cache($baseDest);
+        invalidate_dir_cache($targetCheckDir);
+        json_out($res);
+    }
+
+    $errStr = (string)($res['error'] ?? '');
+    if (strpos($errStr, 'Acao nao suportada') !== false || !empty($res['needs_gateway_fallback'])) {
+        $fb = slx_gateway_extract_fallback($archivePath, $baseDest, $mode, $subName, $overwrite, $denyList);
+        $code = (int)($fb['code'] ?? (!empty($fb['ok']) ? 200 : 400));
+        unset($fb['code']);
+        json_out($fb, $code);
+    }
+
+    json_out($res, 400);
+}
+
 if ($route === 'upload' && $method === 'POST') {
     $rawTarget = normalize_rel_path($_POST['path'] ?? '/');
     if ($rawTarget === '/') {

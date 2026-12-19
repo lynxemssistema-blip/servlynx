@@ -138,7 +138,7 @@ class QNAPClient:
                 _, out, err = self.ssh.exec_command(cmd, timeout=25)
                 return out.read().decode("utf-8", errors="replace"), err.read().decode("utf-8", errors="replace")
 
-    def run_bridge_rpc(self, action, payload=None):
+    def run_bridge_rpc(self, action, payload=None, timeout=30):
         """Executa exatamente o mesmo dispatch_task do qnap_bridge.py diretamente no QNAP via stdin."""
         task_json = json.dumps({"action": action, "payload": payload or {}}, ensure_ascii=False)
         py_cmd = (
@@ -149,7 +149,7 @@ class QNAPClient:
         )
         with self.lock:
             self._connect()
-            stdin, stdout, stderr = self.ssh.exec_command(py_cmd, timeout=30)
+            stdin, stdout, stderr = self.ssh.exec_command(py_cmd, timeout=timeout)
             stdin.write(task_json)
             stdin.channel.shutdown_write()
             out = stdout.read().decode("utf-8", errors="replace").strip()
@@ -162,10 +162,50 @@ class QNAPClient:
 qnap = QNAPClient()
 
 
+def sync_qnap_agent_files(restart_if_changed=True):
+    """Sincroniza qnap_bridge.py e secrets.json locais com o QNAP via SSH/SFTP se houver alteracoes."""
+    local_bridge = os.path.join(BASE_DIR, "qnap_bridge.py")
+    if not os.path.isfile(local_bridge):
+        return False
+    remote_dir = "/share/CACHEDEV1_DATA/.servlynx"
+    remote_bridge = remote_dir + "/qnap_bridge.py"
+    with open(local_bridge, "rb") as f:
+        local_bytes = f.read()
+    local_sha = hashlib.sha256(local_bytes).hexdigest()
+
+    qnap.exec(f"mkdir -p {remote_dir}")
+    out_sha, _ = qnap.exec(
+        f"/mnt/ext/opt/Python/bin/python -c \"import hashlib; print(hashlib.sha256(open('{remote_bridge}','rb').read()).hexdigest())\" 2>/dev/null || true"
+    )
+    changed = (out_sha.strip() != local_sha)
+    with qnap.lock:
+        qnap._connect()
+        if changed:
+            with qnap.sftp.open(remote_bridge, "wb") as rf:
+                rf.write(local_bytes)
+        local_sec = os.path.join(BASE_DIR, "secrets.json")
+        if os.path.isfile(local_sec):
+            with open(local_sec, "rb") as lf:
+                sec_bytes = lf.read()
+            with qnap.sftp.open(remote_dir + "/secrets.json", "wb") as sf:
+                sf.write(sec_bytes)
+            qnap.sftp.chmod(remote_dir + "/secrets.json", 0o600)
+    if changed and restart_if_changed:
+        qnap.exec("pkill -f qnap_bridge.py || kill $(cat /share/CACHEDEV1_DATA/.servlynx/bridge.pid 2>/dev/null) 2>/dev/null || true")
+        time.sleep(1)
+        qnap.exec("/mnt/ext/opt/Python/bin/python /share/CACHEDEV1_DATA/.servlynx/qnap_bridge.py --daemon")
+        print("[Supervisor] qnap_bridge.py atualizado e reiniciado no QNAP.")
+    return changed
+
+
 def ensure_qnap_agent_supervisor():
     """Verifica a cada 30s se o agente ponte residente no QNAP esta ativo."""
+    synced_once = False
     while True:
         try:
+            if not synced_once:
+                sync_qnap_agent_files(restart_if_changed=True)
+                synced_once = True
             out, _ = qnap.exec("ps | grep '[q]nap_bridge.py'")
             if "qnap_bridge.py" not in out:
                 print("[Supervisor] Iniciando qnap_bridge.py no QNAP...")
@@ -446,6 +486,18 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             act = "write_text" if route == "save_text" else route
             self._send_json(qnap.run_bridge_rpc(act, body))
+            return
+
+        if route == "compress" and method == "POST":
+            body = self._read_json()
+            res = qnap.run_bridge_rpc("compress_archive", body, timeout=180)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if route == "extract" and method == "POST":
+            body = self._read_json()
+            res = qnap.run_bridge_rpc("extract_archive", body, timeout=180)
+            self._send_json(res, 200 if res.get("ok") else 400)
             return
 
         if route == "preview":

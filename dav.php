@@ -118,7 +118,7 @@ function dav_is_windows_probe($relPath) {
     return in_array($base, ['desktop.ini', 'autorun.inf', 'thumbs.db', 'folder.jpg', 'folder.gif', '.ds_store'], true);
 }
 
-function dav_list_dir_raw($dirPath, $maxAge = 8) {
+function dav_list_dir_raw($dirPath, $maxAge = 15) {
     $norm = normalize_rel_path($dirPath);
     $cacheFile = DATA_DIR . '/dir_cache_' . md5($norm) . '.json';
     if ($maxAge > 0 && file_exists($cacheFile) && (time() - @filemtime($cacheFile)) <= $maxAge) {
@@ -190,33 +190,102 @@ function dav_response_entry($relPath, $isDir, $size, $mtime, $name) {
          . "  </D:response>\n";
 }
 
+function dav_match_item_in_list($items, $targetName) {
+    foreach ($items as $it) {
+        if (($it['name'] ?? '') === $targetName) {
+            return $it;
+        }
+    }
+    foreach ($items as $it) {
+        if (strcasecmp((string)($it['name'] ?? ''), (string)$targetName) === 0) {
+            return $it;
+        }
+    }
+    return null;
+}
+
 function dav_find_entry($user, $relPath) {
     $norm = normalize_rel_path($relPath);
     if ($norm === '/') {
-        return ['exists' => true, 'is_dir' => true, 'size' => 0, 'mtime' => time(), 'name' => 'ServLynx Drive'];
+        return ['exists' => true, 'canonical_path' => '/', 'is_dir' => true, 'size' => 0, 'mtime' => time(), 'name' => 'ServLynx Drive'];
     }
     if (dav_is_windows_probe($norm)) {
         return ['exists' => false];
     }
     $parent = normalize_rel_path(dirname($norm));
     $targetName = basename($norm);
-    $res = dav_list_dir_raw($parent, 8);
-    if (empty($res['ok'])) {
-        return ['exists' => false];
-    }
-    $items = filter_items_for_user($user, $parent, $res['items'] ?? []);
-    foreach ($items as $it) {
-        if (($it['name'] ?? '') === $targetName) {
-            return [
-                'exists' => true,
-                'is_dir' => !empty($it['is_dir']),
-                'size' => (int)($it['size'] ?? 0),
-                'mtime' => (int)($it['mtime'] ?? time()),
-                'name' => $targetName
-            ];
+    if (is_path_allowed($user, $parent, 'list')) {
+        $res = dav_list_dir_raw($parent, 15);
+        if (!empty($res['ok'])) {
+            $items = filter_items_for_user($user, $parent, $res['items'] ?? []);
+            $matched = dav_match_item_in_list($items, $targetName);
+            if ($matched) {
+                $realName = (string)$matched['name'];
+                $canon = ($parent === '/' ? '' : $parent) . '/' . $realName;
+                return [
+                    'exists' => true,
+                    'canonical_path' => $canon,
+                    'is_dir' => !empty($matched['is_dir']),
+                    'size' => (int)($matched['size'] ?? 0),
+                    'mtime' => (int)($matched['mtime'] ?? time()),
+                    'name' => $realName
+                ];
+            }
         }
     }
-    return ['exists' => false];
+
+    // Resolucao case-insensitive por segmento para referencias do Windows/SolidWorks
+    $segs = explode('/', ltrim($norm, '/'));
+    $curDir = '/';
+    $lastMatched = null;
+    foreach ($segs as $idx => $seg) {
+        if (!is_path_allowed($user, $curDir, 'list')) {
+            return ['exists' => false];
+        }
+        $res = dav_list_dir_raw($curDir, 15);
+        if (empty($res['ok'])) {
+            return ['exists' => false];
+        }
+        $items = filter_items_for_user($user, $curDir, $res['items'] ?? []);
+        $matched = dav_match_item_in_list($items, $seg);
+        if (!$matched) {
+            return ['exists' => false];
+        }
+        $realName = (string)$matched['name'];
+        $nextPath = ($curDir === '/' ? '' : $curDir) . '/' . $realName;
+        if ($idx < count($segs) - 1 && empty($matched['is_dir'])) {
+            return ['exists' => false];
+        }
+        $curDir = $nextPath;
+        $lastMatched = $matched;
+    }
+    if (!$lastMatched) {
+        return ['exists' => false];
+    }
+    return [
+        'exists' => true,
+        'canonical_path' => $curDir,
+        'is_dir' => !empty($lastMatched['is_dir']),
+        'size' => (int)($lastMatched['size'] ?? 0),
+        'mtime' => (int)($lastMatched['mtime'] ?? time()),
+        'name' => (string)$lastMatched['name']
+    ];
+}
+
+function dav_resolve_target_path($user, $relPath) {
+    $norm = normalize_rel_path($relPath);
+    if ($norm === '/') return '/';
+    $existing = dav_find_entry($user, $norm);
+    if (!empty($existing['exists']) && !empty($existing['canonical_path'])) {
+        return $existing['canonical_path'];
+    }
+    $parent = normalize_rel_path(dirname($norm));
+    $parentEntry = dav_find_entry($user, $parent);
+    if (!empty($parentEntry['exists']) && !empty($parentEntry['is_dir']) && !empty($parentEntry['canonical_path'])) {
+        $pCanon = $parentEntry['canonical_path'];
+        return ($pCanon === '/' ? '' : $pCanon) . '/' . basename($norm);
+    }
+    return $norm;
 }
 
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
@@ -232,16 +301,18 @@ if ($method === 'OPTIONS') {
 }
 
 $currentUser = dav_require_auth();
-$davPath = dav_extract_path();
+$davPathRaw = dav_extract_path();
+
+if (in_array($method, ['PROPFIND', 'GET', 'HEAD'], true) && dav_is_windows_probe($davPathRaw)) {
+    http_response_code(404);
+    exit('Not found');
+}
+
+$davPath = dav_resolve_target_path($currentUser, $davPathRaw);
 
 if (!is_path_allowed($currentUser, $davPath, 'list')) {
     http_response_code(403);
     exit('Acesso negado.');
-}
-
-if (in_array($method, ['PROPFIND', 'GET', 'HEAD'], true) && dav_is_windows_probe($davPath)) {
-    http_response_code(404);
-    exit('Not found');
 }
 
 if ($method === 'PROPFIND') {
@@ -251,11 +322,12 @@ if ($method === 'PROPFIND') {
         http_response_code(404);
         exit('Not found');
     }
+    $davPath = $entry['canonical_path'] ?? $davPath;
 
     $entriesXml = dav_response_entry($davPath, $entry['is_dir'], $entry['size'], $entry['mtime'], $entry['name']);
 
     if ($entry['is_dir'] && strtolower((string)$depth) !== '0') {
-        $listRes = dav_list_dir_raw($davPath, 8);
+        $listRes = dav_list_dir_raw($davPath, 15);
         if (!empty($listRes['ok'])) {
             $children = filter_items_for_user($currentUser, $davPath, $listRes['items'] ?? []);
             foreach ($children as $ch) {
@@ -293,6 +365,7 @@ if ($method === 'GET' || $method === 'HEAD') {
         http_response_code(404);
         exit('Not found');
     }
+    $davPath = $entry['canonical_path'] ?? $davPath;
     if ($entry['is_dir']) {
         http_response_code(200);
         header('Content-Type: text/html; charset=utf-8');
@@ -412,7 +485,7 @@ if ($method === 'DELETE') {
 }
 
 if ($method === 'MOVE' || $method === 'COPY') {
-    $destPath = dav_extract_dest_path();
+    $destPath = dav_resolve_target_path($currentUser, dav_extract_dest_path());
     if (!$destPath || $davPath === '/' || $destPath === '/' || !is_path_allowed($currentUser, $destPath, 'write')) {
         http_response_code(403);
         exit;

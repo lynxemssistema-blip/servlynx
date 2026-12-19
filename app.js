@@ -76,31 +76,180 @@
     });
   }
 
+  function buildFolderSvg(isShare) {
+    const netBar = isShare
+      ? '<rect x="8" y="23" width="16" height="3" rx="1.2" fill="#0284c7"/><circle cx="16" cy="24.5" r="2" fill="#0067c0" stroke="#fff" stroke-width="0.9"/>'
+      : '';
+    return `<svg viewBox="0 0 32 32" class="ft-svg" aria-hidden="true"><path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h5.6a2 2 0 0 1 1.4.58l1.4 1.42a1.5 1.5 0 0 0 1.06.44H26.5A2.5 2.5 0 0 1 29 10.94V24a2.5 2.5 0 0 1-2.5 2.5h-21A2.5 2.5 0 0 1 3 24V8.5z" fill="#f59e0b"/><path d="M3 11.5h26V24a2.5 2.5 0 0 1-2.5 2.5h-21A2.5 2.5 0 0 1 3 24V11.5z" fill="#fcd34d"/>${netBar}</svg>`;
+  }
+
+  function buildRarIconSvg() {
+    return '<svg viewBox="0 0 32 32" class="ft-svg" aria-hidden="true"><rect x="4" y="3" width="24" height="7" rx="1.5" fill="#7c3aed"/><rect x="4" y="10" width="24" height="7" rx="1.5" fill="#2563eb"/><rect x="4" y="17" width="24" height="7" rx="1.5" fill="#16a34a"/><rect x="13" y="2" width="6" height="23" rx="1" fill="#facc15" opacity="0.92"/><path d="M14 5h4v2h-4zm0 4h4v2h-4zm0 4h4v2h-4zm0 4h4v2h-4z" fill="#78350f"/><rect x="4" y="21.5" width="24" height="8.5" rx="2" fill="#5b21b6"/><text x="16" y="27.8" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="6.4" font-weight="800" fill="#fff">RAR</text></svg>';
+  }
+
+  function buildFileIconSvg(badge, color, motif) {
+    const cleanBadge = escapeHtml(String(badge || 'FILE').slice(0, 4).toUpperCase());
+    const fSize = cleanBadge.length >= 4 ? '5.4' : '6.2';
+    let glyph = '';
+    if (motif === 'sw_part') {
+      glyph = '<polygon points="16,6.5 22,9.8 16,13.1 10,9.8" fill="#86efac" stroke="#15803d" stroke-width="0.9"/><polygon points="10,9.8 16,13.1 16,19.4 10,16.1" fill="#22c55e" stroke="#15803d" stroke-width="0.9"/><polygon points="22,9.8 22,16.1 16,19.4 16,13.1" fill="#16a34a" stroke="#14532d" stroke-width="0.9"/>';
+    } else if (motif === 'sw_asm') {
+      glyph = '<polygon points="13,7 18,9.6 13,12.2 8,9.6" fill="#fde68a" stroke="#b45309" stroke-width="0.8"/><polygon points="8,9.6 13,12.2 13,17.2 8,14.6" fill="#f59e0b" stroke="#b45309" stroke-width="0.8"/><polygon points="19,9.5 24,12.1 19,14.7 14,12.1" fill="#bae6fd" stroke="#0369a1" stroke-width="0.8"/><polygon points="14,12.1 19,14.7 19,19.4 14,16.8" fill="#0ea5e9" stroke="#0369a1" stroke-width="0.8"/>';
+    } else if (motif === 'sw_drw') {
+      glyph = '<rect x="8" y="6.8" width="14.5" height="11.2" rx="0.8" fill="#eff6ff" stroke="#0284c7" stroke-width="1"/><rect x="9.6" y="8.4" width="5" height="4.2" fill="none" stroke="#0284c7" stroke-width="0.9"/><circle cx="18.2" cy="10.5" r="2.1" fill="none" stroke="#dc2626" stroke-width="0.9"/><line x1="9.6" y1="15.2" x2="21" y2="15.2" stroke="#64748b" stroke-width="0.9"/>';
+    } else if (motif === 'cad_3d') {
+      glyph = '<polygon points="16,6.8 21.8,9.8 21.8,15.8 16,18.8 10.2,15.8 10.2,9.8" fill="#dbeafe" stroke="#2563eb" stroke-width="1"/><path d="M10.2 9.8L16 12.8l5.8-3M16 12.8v6" fill="none" stroke="#2563eb" stroke-width="1"/>';
+    } else if (motif === 'cad_2d') {
+      glyph = '<path d="M9.5 17.5L16 7.5l6.5 10M11.5 14.5h9" fill="none" stroke="#be123c" stroke-width="1.3" stroke-linecap="round"/><circle cx="16" cy="7.5" r="1.4" fill="#be123c"/>';
+    } else if (motif === 'excel') {
+      glyph = '<rect x="9" y="7.5" width="13" height="10" rx="1" fill="#dcfce7" stroke="#15803d" stroke-width="0.9"/><path d="M14 7.5v10M9 12.5h13" stroke="#15803d" stroke-width="0.9"/>';
+    } else if (motif === 'archive') {
+      glyph = '<rect x="14" y="5.5" width="4" height="12.5" rx="0.8" fill="#fef3c7" stroke="#b45309" stroke-width="0.8"/><path d="M14 8h2M16 10.5h2M14 13h2" stroke="#b45309" stroke-width="1.1"/>';
+    } else if (motif === 'image') {
+      glyph = '<rect x="8.8" y="7.5" width="13.4" height="10" rx="1" fill="#ecfeff" stroke="#0891b2" stroke-width="0.9"/><circle cx="12.4" cy="10.6" r="1.3" fill="#06b6d4"/><path d="M9.5 16.6l3.6-3.4 2.6 2.2 2.4-2.8 3.4 4z" fill="#0891b2"/>';
+    } else if (motif === 'audio') {
+      glyph = '<path d="M13 15.8V8.8l7-1.4v7" fill="none" stroke="#9333ea" stroke-width="1.4" stroke-linecap="round"/><circle cx="11.5" cy="16.2" r="2" fill="#9333ea"/><circle cx="18.5" cy="14.8" r="2" fill="#9333ea"/>';
+    } else if (motif === 'video') {
+      glyph = '<rect x="8.5" y="7.8" width="14" height="9.6" rx="1.5" fill="#fff1f2" stroke="#e11d48" stroke-width="1"/><polygon points="14,10.2 18.6,12.6 14,15" fill="#e11d48"/>';
+    } else if (motif === 'code') {
+      glyph = '<path d="M13 9.5L9.5 12.6 13 15.7M19 9.5l3.5 3.1-3.5 3.1M17 8.5l-2 8" fill="none" stroke="#4338ca" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>';
+    } else if (motif === 'exec') {
+      glyph = '<rect x="8.5" y="7.5" width="14" height="10" rx="1.2" fill="#f1f5f9" stroke="#334155" stroke-width="1"/><path d="M11 10.6l2.4 2-2.4 2M14.5 14.5h4.2" fill="none" stroke="#0f172a" stroke-width="1.2" stroke-linecap="round"/>';
+    } else if (motif === 'ppt') {
+      glyph = '<circle cx="16" cy="12.5" r="4.6" fill="#ffedd5" stroke="#ea580c" stroke-width="1.1"/><path d="M16 7.9v4.6h4.6" fill="#ea580c"/>';
+    } else if (motif === 'lock') {
+      glyph = '<rect x="11" y="11.2" width="10" height="6.4" rx="1.2" fill="#fef3c7" stroke="#b45309" stroke-width="1"/><path d="M13 11.2V9.3a3 3 0 0 1 6 0v1.9" fill="none" stroke="#b45309" stroke-width="1.1"/>';
+    } else {
+      glyph = '<line x1="9.5" y1="9.5" x2="18.5" y2="9.5" stroke="#94a3b8" stroke-width="1.4" stroke-linecap="round"/><line x1="9.5" y1="12.8" x2="21.5" y2="12.8" stroke="#cbd5e1" stroke-width="1.4" stroke-linecap="round"/><line x1="9.5" y1="16" x2="17.5" y2="16" stroke="#cbd5e1" stroke-width="1.4" stroke-linecap="round"/>';
+    }
+    return `<svg viewBox="0 0 32 32" class="ft-svg" aria-hidden="true"><path d="M6.5 2.5h13l6 6V27a2 2 0 0 1-2 2h-17a2 2 0 0 1-2-2V4.5a2 2 0 0 1 2-2z" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/><path d="M19.5 2.5v4.5a1.5 1.5 0 0 0 1.5 1.5h4.5z" fill="#e2e8f0"/>${glyph}<rect x="3.5" y="20" width="25" height="9.2" rx="2.2" fill="${color}"/><text x="16" y="26.7" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="${fSize}" font-weight="700" fill="#ffffff">${cleanBadge}</text></svg>`;
+  }
+
+  const FILE_TYPE_DEFS = {
+    sldprt: ['PRT', '#16a34a', 'sw_part', 'Peça SolidWorks (SLDPRT)'],
+    sldasm: ['ASM', '#d97706', 'sw_asm', 'Montagem SolidWorks (SLDASM)'],
+    slddrw: ['DRW', '#0284c7', 'sw_drw', 'Desenho SolidWorks (SLDDRW)'],
+    eprt:   ['ePRT', '#0d9488', 'cad_3d', 'eDrawings Part (EPRT)'],
+    easm:   ['eASM', '#0d9488', 'cad_3d', 'eDrawings Assembly (EASM)'],
+    edrw:   ['eDRW', '#0d9488', 'sw_drw', 'eDrawings Drawing (EDRW)'],
+    step:   ['STEP', '#2563eb', 'cad_3d', 'Modelo 3D STEP'],
+    stp:    ['STP', '#2563eb', 'cad_3d', 'Modelo 3D STEP'],
+    iges:   ['IGES', '#2563eb', 'cad_3d', 'Modelo 3D IGES'],
+    igs:    ['IGS', '#2563eb', 'cad_3d', 'Modelo 3D IGES'],
+    stl:    ['STL', '#4f46e5', 'cad_3d', 'Malha 3D STL'],
+    obj:    ['OBJ', '#4f46e5', 'cad_3d', 'Objeto 3D OBJ'],
+    '3mf':  ['3MF', '#4f46e5', 'cad_3d', 'Modelo 3D 3MF'],
+    dwg:    ['DWG', '#be123c', 'cad_2d', 'Desenho AutoCAD (DWG)'],
+    dxf:    ['DXF', '#9f1239', 'cad_2d', 'Desenho CAD (DXF)'],
+    pdf:    ['PDF', '#dc2626', 'pdf', 'Documento PDF'],
+    doc:    ['DOC', '#1d4ed8', 'word', 'Documento Word'],
+    docx:   ['DOCX', '#1d4ed8', 'word', 'Documento Word'],
+    odt:    ['ODT', '#1d4ed8', 'word', 'Documento de Texto (ODT)'],
+    rtf:    ['RTF', '#1d4ed8', 'word', 'Documento RTF'],
+    xls:    ['XLS', '#15803d', 'excel', 'Planilha Excel'],
+    xlsx:   ['XLSX', '#15803d', 'excel', 'Planilha Excel'],
+    csv:    ['CSV', '#15803d', 'excel', 'Planilha CSV'],
+    ods:    ['ODS', '#15803d', 'excel', 'Planilha ODS'],
+    ppt:    ['PPT', '#ea580c', 'ppt', 'Apresentação PowerPoint'],
+    pptx:   ['PPTX', '#ea580c', 'ppt', 'Apresentação PowerPoint'],
+    odp:    ['ODP', '#ea580c', 'ppt', 'Apresentação ODP'],
+    png:    ['PNG', '#0891b2', 'image', 'Imagem PNG'],
+    jpg:    ['JPG', '#0891b2', 'image', 'Imagem JPEG'],
+    jpeg:   ['JPG', '#0891b2', 'image', 'Imagem JPEG'],
+    gif:    ['GIF', '#0891b2', 'image', 'Imagem GIF'],
+    webp:   ['WEBP', '#0891b2', 'image', 'Imagem WebP'],
+    svg:    ['SVG', '#0891b2', 'image', 'Imagem Vetorial SVG'],
+    bmp:    ['BMP', '#0891b2', 'image', 'Imagem BMP'],
+    ico:    ['ICO', '#0891b2', 'image', 'Ícone ICO'],
+    heic:   ['HEIC', '#0891b2', 'image', 'Imagem HEIC'],
+    heif:   ['HEIF', '#0891b2', 'image', 'Imagem HEIF'],
+    avif:   ['AVIF', '#0891b2', 'image', 'Imagem AVIF'],
+    psd:    ['PSD', '#0369a1', 'image', 'Adobe Photoshop (PSD)'],
+    ai:     ['AI', '#c2410c', 'image', 'Adobe Illustrator (AI)'],
+    cdr:    ['CDR', '#15803d', 'image', 'CorelDRAW (CDR)'],
+    mp4:    ['MP4', '#e11d48', 'video', 'Vídeo MP4'],
+    m4v:    ['M4V', '#e11d48', 'video', 'Vídeo MP4'],
+    mkv:    ['MKV', '#e11d48', 'video', 'Vídeo MKV'],
+    avi:    ['AVI', '#e11d48', 'video', 'Vídeo AVI'],
+    mov:    ['MOV', '#e11d48', 'video', 'Vídeo MOV'],
+    webm:   ['WEBM', '#e11d48', 'video', 'Vídeo WebM'],
+    '3gp':  ['3GP', '#e11d48', 'video', 'Vídeo 3GP'],
+    mp3:    ['MP3', '#9333ea', 'audio', 'Áudio MP3'],
+    wav:    ['WAV', '#9333ea', 'audio', 'Áudio WAV'],
+    flac:   ['FLAC', '#9333ea', 'audio', 'Áudio FLAC'],
+    m4a:    ['M4A', '#9333ea', 'audio', 'Áudio M4A'],
+    aac:    ['AAC', '#9333ea', 'audio', 'Áudio AAC'],
+    ogg:    ['OGG', '#9333ea', 'audio', 'Áudio OGG'],
+    opus:   ['OPUS', '#9333ea', 'audio', 'Áudio OPUS'],
+    wma:    ['WMA', '#9333ea', 'audio', 'Áudio WMA'],
+    zip:    ['ZIP', '#b45309', 'archive', 'Arquivo Compactado ZIP'],
+    '7z':   ['7Z', '#4f46e5', 'archive', 'Arquivo 7-Zip'],
+    tar:    ['TAR', '#b45309', 'archive', 'Arquivo TAR'],
+    gz:     ['GZ', '#b45309', 'archive', 'Arquivo Compactado GZ'],
+    tgz:    ['TGZ', '#b45309', 'archive', 'Arquivo TAR.GZ'],
+    'tar.gz':  ['TGZ', '#b45309', 'archive', 'Arquivo TAR.GZ'],
+    'tar.bz2': ['TBZ2', '#b45309', 'archive', 'Arquivo TAR.BZ2'],
+    'tar.xz':  ['TXZ', '#b45309', 'archive', 'Arquivo TAR.XZ'],
+    bz2:    ['BZ2', '#b45309', 'archive', 'Arquivo Compactado BZ2'],
+    tbz2:   ['TBZ2', '#b45309', 'archive', 'Arquivo TAR.BZ2'],
+    xz:     ['XZ', '#b45309', 'archive', 'Arquivo Compactado XZ'],
+    txz:    ['TXZ', '#b45309', 'archive', 'Arquivo TAR.XZ'],
+    txt:    ['TXT', '#475569', 'text', 'Documento de Texto'],
+    log:    ['LOG', '#475569', 'text', 'Arquivo de Log'],
+    md:     ['MD', '#334155', 'text', 'Markdown'],
+    json:   ['JSON', '#0f766e', 'code', 'Arquivo JSON'],
+    xml:    ['XML', '#0f766e', 'code', 'Arquivo XML'],
+    yml:    ['YML', '#0f766e', 'code', 'Configuração YAML'],
+    yaml:   ['YAML', '#0f766e', 'code', 'Configuração YAML'],
+    ini:    ['INI', '#475569', 'text', 'Configuração INI'],
+    conf:   ['CONF', '#475569', 'text', 'Arquivo de Configuração'],
+    js:     ['JS', '#ca8a04', 'code', 'Código JavaScript'],
+    ts:     ['TS', '#2563eb', 'code', 'Código TypeScript'],
+    py:     ['PY', '#1d4ed8', 'code', 'Script Python'],
+    php:    ['PHP', '#4f46e5', 'code', 'Script PHP'],
+    html:   ['HTML', '#ea580c', 'code', 'Página HTML'],
+    htm:    ['HTM', '#ea580c', 'code', 'Página HTML'],
+    css:    ['CSS', '#0284c7', 'code', 'Folha de Estilo CSS'],
+    sql:    ['SQL', '#0f766e', 'code', 'Script SQL'],
+    sh:     ['SH', '#1e293b', 'exec', 'Shell Script'],
+    bat:    ['BAT', '#1e293b', 'exec', 'Batch Script'],
+    cmd:    ['CMD', '#1e293b', 'exec', 'Script Windows CMD'],
+    ps1:    ['PS1', '#0369a1', 'exec', 'Script PowerShell'],
+    vbs:    ['VBS', '#334155', 'exec', 'Script VBScript'],
+    exe:    ['EXE', '#1e293b', 'exec', 'Aplicativo Windows (EXE)'],
+    msi:    ['MSI', '#1e293b', 'exec', 'Instalador Windows (MSI)'],
+    dll:    ['DLL', '#475569', 'exec', 'Biblioteca Windows (DLL)'],
+    iso:    ['ISO', '#4338ca', 'archive', 'Imagem de Disco ISO']
+  };
+
   function getFileMeta(item) {
     if (item.is_dir) {
-      if (item.is_share) return { ico: '🗄️', type: 'Pasta Compartilhada QNAP' };
-      return { ico: '📁', type: 'Pasta de arquivos' };
+      if (item.is_share) return { ico: buildFolderSvg(true), type: 'Pasta Compartilhada QNAP' };
+      return { ico: buildFolderSvg(false), type: 'Pasta de arquivos' };
     }
-    const ext = (item.ext || '').toLowerCase();
-    const map = {
-      pdf: ['📕', 'Documento PDF'],
-      doc: ['📘', 'Documento Word'], docx: ['📘', 'Documento Word'],
-      xls: ['📗', 'Planilha Excel'], xlsx: ['📗', 'Planilha Excel'], csv: ['📗', 'Planilha CSV'],
-      ppt: ['📙', 'Apresentação PowerPoint'], pptx: ['📙', 'Apresentação PowerPoint'],
-      png: ['🖼️', 'Imagem PNG'], jpg: ['🖼️', 'Imagem JPEG'], jpeg: ['🖼️', 'Imagem JPEG'],
-      gif: ['🖼️', 'Imagem GIF'], webp: ['🖼️', 'Imagem WebP'], svg: ['🖼️', 'Imagem SVG'],
-      mp4: ['🎬', 'Vídeo MP4'], mkv: ['🎬', 'Vídeo MKV'], avi: ['🎬', 'Vídeo AVI'], mov: ['🎬', 'Vídeo MOV'],
-      mp3: ['🎵', 'Áudio MP3'], wav: ['🎵', 'Áudio WAV'], flac: ['🎵', 'Áudio FLAC'],
-      zip: ['📦', 'Arquivo Compactado ZIP'], rar: ['📦', 'Arquivo RAR'], '7z': ['📦', 'Arquivo 7-Zip'], tar: ['📦', 'Arquivo TAR'], gz: ['📦', 'Arquivo GZ'],
-      txt: ['📝', 'Documento de Texto'], log: ['📝', 'Arquivo de Log'], md: ['📝', 'Markdown'],
-      json: ['⚙️', 'JSON'], xml: ['⚙️', 'XML'], yml: ['⚙️', 'YAML'], yaml: ['⚙️', 'YAML'], ini: ['⚙️', 'Configuração'], conf: ['⚙️', 'Configuração'],
-      js: ['💻', 'Código JavaScript'], ts: ['💻', 'Código TypeScript'], py: ['🐍', 'Script Python'], php: ['🐘', 'Script PHP'],
-      html: ['🌐', 'Página HTML'], css: ['🎨', 'Folha de Estilo CSS'], sql: ['🗃️', 'Script SQL'],
-      sh: ['⚡', 'Shell Script'], bat: ['⚡', 'Batch Script'], exe: ['⚙️', 'Executável Windows'],
-      dwg: ['📐', 'Desenho CAD (DWG)'], dxf: ['📐', 'Desenho CAD (DXF)'], sldprt: ['📐', 'SolidWorks Part'], sldasm: ['📐', 'SolidWorks Assembly']
+    const name = String(item.name || '');
+    const low = name.toLowerCase();
+    if (name.startsWith('~$')) {
+      return { ico: buildFileIconSvg('LOCK', '#b45309', 'lock'), type: 'Arquivo de Trava / Temporário' };
+    }
+    let ext = (item.ext || '').toLowerCase();
+    for (const cExt of ['tar.gz', 'tar.bz2', 'tar.xz']) {
+      if (low.endsWith('.' + cExt)) {
+        ext = cExt;
+        break;
+      }
+    }
+    if (ext === 'rar') {
+      return { ico: buildRarIconSvg(), type: 'Arquivo WinRAR (RAR)' };
+    }
+    if (FILE_TYPE_DEFS[ext]) {
+      const [badge, color, motif, label] = FILE_TYPE_DEFS[ext];
+      return { ico: buildFileIconSvg(badge, color, motif), type: label };
+    }
+    return {
+      ico: buildFileIconSvg(ext || 'ARQ', '#64748b', 'text'),
+      type: ext ? `Arquivo ${ext.toUpperCase()}` : 'Arquivo'
     };
-    if (map[ext]) return { ico: map[ext][0], type: map[ext][1] };
-    return { ico: '📄', type: ext ? `Arquivo ${ext.toUpperCase()}` : 'Arquivo' };
   }
 
   function isTextExt(ext) {
@@ -117,6 +266,19 @@
 
   function isVideoExt(ext) {
     return ['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', '3gp'].includes((ext || '').toLowerCase());
+  }
+
+  function isArchiveFile(item) {
+    if (!item || item.is_dir) return false;
+    const name = String(item.name || '').toLowerCase();
+    return /\.(tar\.gz|tar\.bz2|tar\.xz|zip|rar|7z|tar|tgz|tbz2|txz|gz|bz2|xz)$/i.test(name);
+  }
+
+  function getArchiveStem(filename) {
+    const s = String(filename || 'arquivo');
+    const stripped = s.replace(/\.(tar\.gz|tar\.bz2|tar\.xz)$/i, '');
+    if (stripped !== s && stripped.length > 0) return stripped;
+    return s.replace(/\.[^.]+$/, '') || s;
   }
 
   function mediaUrl(path, inline = true) {
@@ -915,6 +1077,12 @@
     $('btnRename').disabled = count !== 1 || !canWriteHere || isRootChildSelected || hasRestrictedSelected;
     $('btnDelete').disabled = count === 0 || !canDeleteHere || (isRootChildSelected && !isAdmin) || hasRestrictedSelected;
     $('btnDownload').disabled = count !== 1;
+    if ($('btnCompress')) {
+      $('btnCompress').disabled = count === 0 || cp === '/' || !canWriteHere || isRootChildSelected || hasRestrictedSelected;
+    }
+    if ($('btnExtract')) {
+      $('btnExtract').disabled = count !== 1 || !isArchiveFile(sel[0]) || cp === '/' || !canWriteHere || isRootChildSelected || hasRestrictedSelected;
+    }
     $('btnProperties').disabled = count !== 1;
     if ($('btnShareDir')) {
       const canShareSel = (count === 1 && sel[0].is_dir) || cp !== '/';
@@ -1157,6 +1325,23 @@
       }
       return;
     }
+    if (isArchiveFile(item)) {
+      const meta = getFileMeta(item);
+      const itemParent = '/' + item.path.split('/').filter(Boolean).slice(0, -1).join('/');
+      const canExtractHere = itemParent !== '/' && (state.user?.role === 'admin' || canWriteCurrentDir());
+      showModal(`📦 ${item.name}`, `
+        <p style="margin-top:0"><strong>${escapeHtml(meta.type)}</strong> • ${formatBytes(item.size)}</p>
+        <p style="color:var(--text-muted);font-size:13px;margin-bottom:0">
+          Deseja extrair os arquivos diretamente dentro do servidor (sem precisar baixar para o seu computador)?
+        </p>
+      `, [
+        ...(canExtractHere ? [{ text: '📂 Descompactar no Servidor...', cls: 'btn-primary', onClick: () => { closeModal(); openExtractModal(item); } }] : []),
+        { text: '💻 Abrir no PC (Drive)', cls: 'btn-secondary', onClick: () => { closeModal(); openItemInLocalDrive(item); } },
+        { text: '⬇️ Baixar Arquivo', cls: 'btn-secondary', onClick: () => { closeModal(); downloadItem(item); } },
+        { text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }
+      ]);
+      return;
+    }
     downloadItem(item);
   }
 
@@ -1200,6 +1385,8 @@
         <button class="btn-primary" id="detOpenBtn">${item.is_dir ? 'Abrir Pasta' : isAudioExt(item.ext) ? '🎵 Tocar Música' : isImageExt(item.ext) ? '📷 Ver Foto' : 'Abrir / Visualizar'}</button>
         <button class="btn-secondary" id="detOpenLocalBtn">💻 Abrir no PC (Drive sem baixar)</button>
         <button class="btn-secondary" id="detDlBtn">⬇️ Baixar ${item.is_dir ? '(ZIP)' : ''}</button>
+        ${(isArchiveFile(item) && currentPath() !== '/' && canWriteCurrentDir()) ? '<button class="btn-secondary" id="detExtractBtn">📂 Descompactar no Servidor...</button>' : ''}
+        ${(currentPath() !== '/' && canWriteCurrentDir() && item.path.split('/').filter(Boolean).length > 1) ? '<button class="btn-secondary" id="detCompressBtn">📦 Compactar (.zip / .tar.gz)...</button>' : ''}
         ${item.is_dir ? '<button class="btn-secondary" id="detMapDriveBtn">💿 Mapear esta Pasta como Drive (PC)</button>' : ''}
         ${(item.is_dir && canAdminShareDirs()) ? '<button class="btn-secondary" id="detShareBtn">🤝 Compartilhar com Usuário</button>' : ''}
       </div>
@@ -1207,6 +1394,8 @@
     $('detOpenBtn').onclick = () => openItem(item);
     if ($('detOpenLocalBtn')) $('detOpenLocalBtn').onclick = () => openItemInLocalDrive(item);
     $('detDlBtn').onclick = () => downloadItem(item);
+    if ($('detExtractBtn')) $('detExtractBtn').onclick = () => openExtractModal(item);
+    if ($('detCompressBtn')) $('detCompressBtn').onclick = () => openCompressModal([item]);
     if ($('detMapDriveBtn')) $('detMapDriveBtn').onclick = () => openDriveModal(item.path);
     if ($('detShareBtn')) $('detShareBtn').onclick = () => openShareForPath(item.path);
   }
@@ -1376,6 +1565,162 @@
     } catch (e) {
       closeModal();
       toast(e.message, 'err');
+    }
+  }
+
+  function openCompressModal(itemsOverride = null) {
+    const sel = Array.isArray(itemsOverride) && itemsOverride.length ? itemsOverride : getSelectedItems();
+    const cp = currentPath();
+    if (!sel.length || cp === '/') {
+      toast('Abra uma pasta compartilhada e selecione ao menos um item.', 'err');
+      return;
+    }
+    const defaultBase = sel.length === 1 ? (sel[0].is_dir ? sel[0].name : getArchiveStem(sel[0].name)) : (cp.split('/').filter(Boolean).pop() || 'arquivos');
+    const summaryNames = sel.slice(0, 4).map((i) => i.name).join(', ') + (sel.length > 4 ? ` e mais ${sel.length - 4}` : '');
+    showModal('📦 Compactar Direto no Servidor', `
+      <div class="form-group">
+        <label>Itens selecionados (${sel.length})</label>
+        <input type="text" value="${escapeHtml(summaryNames)}" disabled />
+      </div>
+      <div class="form-group">
+        <label>Pasta de destino no servidor</label>
+        <input type="text" id="cmpDestDir" value="${escapeHtml(cp)}" />
+      </div>
+      <div class="form-group">
+        <label>Nome do arquivo compactado</label>
+        <input type="text" id="cmpArchiveName" value="${escapeHtml(defaultBase)}" autofocus />
+      </div>
+      <div class="form-group">
+        <label>Formato</label>
+        <select id="cmpFormat">
+          <option value="zip" selected>ZIP (.zip) — Padrão Windows / QNAP</option>
+          <option value="tar.gz">TAR.GZ (.tar.gz) — Compactado Linux</option>
+        </select>
+      </div>
+      <label class="perm-check" style="margin-top:6px">
+        <input type="checkbox" id="cmpOverwrite" /> Sobrescrever se já existir um arquivo com este nome
+      </label>
+    `, [
+      { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
+      {
+        text: '📦 Compactar no Servidor',
+        cls: 'btn-primary',
+        onClick: async () => {
+          const destDir = ($('cmpDestDir').value || cp).trim();
+          const archiveName = ($('cmpArchiveName').value || '').trim();
+          const format = $('cmpFormat').value || 'zip';
+          const overwrite = !!$('cmpOverwrite').checked;
+          if (!archiveName) { toast('Informe o nome do arquivo compactado.', 'err'); return; }
+          showModal('📦 Compactando no Servidor...', `
+            <p style="margin-top:0">Compactando <strong>${sel.length}</strong> item(ns) diretamente no servidor para <code>${escapeHtml(destDir)}</code>...</p>
+            <div class="progress-track"><div class="progress-fill" style="width:70%"></div></div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:8px">O arquivo está sendo gerado no servidor sem baixar para o seu PC.</div>
+          `, []);
+          try {
+            const res = await apiFetch('compress', {
+              json: {
+                sources: sel.map((i) => i.path),
+                dest_dir: destDir,
+                archive_name: archiveName,
+                format,
+                overwrite
+              }
+            });
+            closeModal();
+            const sizeTxt = res.size ? ` (${formatBytes(res.size)})` : '';
+            toast(`Compactado no servidor: ${res.name || archiveName}${sizeTxt}`, 'ok');
+            loadDirectory(currentPath());
+          } catch (e) {
+            closeModal();
+            toast(e.message, 'err');
+          }
+        }
+      }
+    ]);
+    setTimeout(() => $('cmpArchiveName')?.select(), 60);
+  }
+
+  function openExtractModal(itemOverride = null) {
+    const sel = itemOverride ? [itemOverride] : getSelectedItems();
+    if (sel.length !== 1 || !isArchiveFile(sel[0])) {
+      toast('Selecione um arquivo compactado (.zip, .rar, .7z, .tar.gz).', 'err');
+      return;
+    }
+    const item = sel[0];
+    const parentDir = '/' + item.path.split('/').filter(Boolean).slice(0, -1).join('/');
+    const stem = getArchiveStem(item.name);
+    showModal('📂 Descompactar Direto no Servidor', `
+      <div class="form-group">
+        <label>Arquivo compactado (${formatBytes(item.size)})</label>
+        <input type="text" value="${escapeHtml(item.path)}" disabled />
+      </div>
+      <div class="form-group">
+        <label>Onde extrair</label>
+        <select id="extMode">
+          <option value="subfolder" selected>📂 Em uma subpasta (recomendado: /${escapeHtml(stem)})</option>
+          <option value="here">📁 Direto nesta pasta (${escapeHtml(parentDir)})</option>
+        </select>
+      </div>
+      <div class="form-group" id="extSubfolderWrap">
+        <label>Nome da subpasta de destino</label>
+        <input type="text" id="extSubfolderName" value="${escapeHtml(stem)}" />
+      </div>
+      <div class="form-group">
+        <label>Pasta base de destino</label>
+        <input type="text" id="extDestDir" value="${escapeHtml(parentDir)}" />
+      </div>
+      <div class="form-group">
+        <label>Se já existirem arquivos com o mesmo nome</label>
+        <select id="extOverwrite">
+          <option value="1" selected>Substituir arquivos existentes</option>
+          <option value="0">Manter arquivos existentes (pular)</option>
+        </select>
+      </div>
+    `, [
+      { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
+      {
+        text: '📂 Descompactar no Servidor',
+        cls: 'btn-primary',
+        onClick: async () => {
+          const mode = $('extMode').value || 'subfolder';
+          const destDir = ($('extDestDir').value || parentDir).trim();
+          const subfolderName = ($('extSubfolderName')?.value || stem).trim();
+          const overwrite = $('extOverwrite').value !== '0';
+          if (mode === 'subfolder' && !subfolderName) {
+            toast('Informe o nome da subpasta de destino.', 'err');
+            return;
+          }
+          showModal('📂 Descompactando no Servidor...', `
+            <p style="margin-top:0">Extraindo <strong>${escapeHtml(item.name)}</strong> diretamente no servidor...</p>
+            <div class="progress-track"><div class="progress-fill" style="width:72%"></div></div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:8px">Processando no servidor sem transferir para o seu PC. Arquivos grandes podem levar alguns instantes.</div>
+          `, []);
+          try {
+            const res = await apiFetch('extract', {
+              json: {
+                path: item.path,
+                dest_dir: destDir,
+                mode,
+                subfolder_name: subfolderName,
+                overwrite
+              }
+            });
+            closeModal();
+            const cnt = Number(res.extracted_files || 0);
+            toast(`Extraído com sucesso para ${res.dest || destDir} (${cnt} arquivo(s))!`, 'ok');
+            loadDirectory(currentPath());
+          } catch (e) {
+            closeModal();
+            toast(e.message, 'err');
+          }
+        }
+      }
+    ]);
+    const modeSel = $('extMode');
+    if (modeSel) {
+      modeSel.onchange = () => {
+        $('extSubfolderWrap')?.classList.toggle('hidden', modeSel.value !== 'subfolder');
+      };
     }
   }
 
@@ -4395,6 +4740,16 @@
     if (openLocalCtxBtn) openLocalCtxBtn.disabled = sel.length !== 1;
     menu.querySelector('[data-ctx="open-tab"]').disabled = !(sel.length === 1 && sel[0].is_dir);
     menu.querySelector('[data-ctx="download"]').disabled = sel.length !== 1;
+    const compressCtxBtn = menu.querySelector('[data-ctx="compress"]');
+    if (compressCtxBtn) {
+      compressCtxBtn.disabled = $('btnCompress') ? $('btnCompress').disabled : (sel.length === 0 || cp === '/' || !canWrite);
+    }
+    const extractCtxBtn = menu.querySelector('[data-ctx="extract"]');
+    if (extractCtxBtn) {
+      const showExt = sel.length === 1 && isArchiveFile(sel[0]);
+      extractCtxBtn.classList.toggle('hidden', !showExt);
+      extractCtxBtn.disabled = !showExt || ($('btnExtract') ? $('btnExtract').disabled : !canWrite);
+    }
     menu.querySelector('[data-ctx="paste"]').disabled = !canWrite;
     menu.querySelector('[data-ctx="rename"]').disabled = $('btnRename').disabled;
     menu.querySelector('[data-ctx="cut"]').disabled = $('btnCut').disabled;
@@ -4538,6 +4893,8 @@
     $('btnRename').onclick = openRenameModal;
     $('btnDelete').onclick = doDeleteSelected;
     $('btnDownload').onclick = () => { const s = getSelectedItems(); if (s[0]) downloadItem(s[0]); };
+    if ($('btnCompress')) $('btnCompress').onclick = () => openCompressModal();
+    if ($('btnExtract')) $('btnExtract').onclick = () => openExtractModal();
     $('btnProperties').onclick = openPropertiesModal;
     if ($('btnShareDir')) {
       $('btnShareDir').onclick = () => {
@@ -4726,6 +5083,8 @@
         if (act === 'open-local' && sel[0]) openItemInLocalDrive(sel[0]);
         if (act === 'open-tab' && sel[0] && sel[0].is_dir) addTab(sel[0].path);
         if (act === 'download' && sel[0]) downloadItem(sel[0]);
+        if (act === 'compress') openCompressModal();
+        if (act === 'extract' && sel[0]) openExtractModal(sel[0]);
         if (act === 'cut') $('btnCut').click();
         if (act === 'copy') $('btnCopy').click();
         if (act === 'paste') doPaste(contextMenuTargetDir || currentPath());

@@ -625,7 +625,7 @@ function cleanup_old_bridge_files() {
         if (!$files) continue;
         foreach ($files as $f) {
             $base = basename($f);
-            $ttl = (strpos($base, 'inline_cache_') === 0) ? 900 : 180;
+            $ttl = (strpos($base, 'inline_cache_') === 0) ? 3600 : 180;
             if (@filemtime($f) < ($now - $ttl)) {
                 @unlink($f);
             }
@@ -707,7 +707,17 @@ function detect_media_mime($filename, $fallbackMime = 'application/octet-stream'
         'txt'  => 'text/plain; charset=utf-8',
         'json' => 'application/json; charset=utf-8',
         'xml'  => 'application/xml; charset=utf-8',
-        'zip'  => 'application/zip'
+        'zip'  => 'application/zip',
+        'sldprt' => 'application/octet-stream',
+        'sldasm' => 'application/octet-stream',
+        'slddrw' => 'application/octet-stream',
+        'eprt'   => 'application/octet-stream',
+        'easm'   => 'application/octet-stream',
+        'edrw'   => 'application/octet-stream',
+        'step'   => 'application/step',
+        'stp'    => 'application/step',
+        'dxf'    => 'image/vnd.dxf',
+        'dwg'    => 'application/acad'
     ];
     if ($ext !== '' && isset($map[$ext])) {
         return $map[$ext];
@@ -750,7 +760,7 @@ function fetch_qnap_file($path, $useCache = false, $forceRefresh = false) {
         $lockFp = @fopen($lockFile, 'c');
         if ($lockFp) @flock($lockFp, LOCK_EX);
 
-        if (!$forceRefresh && file_exists($cacheBin) && file_exists($cacheMeta) && (time() - @filemtime($cacheBin)) <= 900) {
+        if (!$forceRefresh && file_exists($cacheBin) && file_exists($cacheMeta) && (time() - @filemtime($cacheBin)) <= 3600) {
             $meta = read_json_file($cacheMeta, []);
             if ($lockFp) { @flock($lockFp, LOCK_UN); @fclose($lockFp); }
             return [
@@ -1228,4 +1238,561 @@ function build_user_credentials_messages($u, $plainPassword, $customNote = '') {
         'html' => $htmlBody,
         'whatsapp' => $waText
     ];
+}
+
+function call_qnap_bridge_batch($requests, $timeout_sec = 55) {
+    $results = [];
+    if (!is_array($requests) || count($requests) === 0) return $results;
+    $chunks = array_chunk($requests, 5, true);
+    foreach ($chunks as $chunk) {
+        $pending = [];
+        foreach ($chunk as $idx => $req) {
+            $reqId = 'req_' . bin2hex(random_bytes(8));
+            $taskFile = QUEUE_DIR . '/' . $reqId . '.json';
+            $respFile = RESP_DIR . '/' . $reqId . '.json';
+            write_json_file($taskFile, [
+                'id' => $reqId,
+                'action' => $req['action'],
+                'payload' => $req['payload'] ?? [],
+                'created_at' => microtime(true)
+            ]);
+            $pending[$idx] = ['task' => $taskFile, 'resp' => $respFile];
+        }
+        $deadline = microtime(true) + $timeout_sec;
+        while (count($pending) > 0 && microtime(true) < $deadline) {
+            foreach ($pending as $idx => $paths) {
+                if (file_exists($paths['resp'])) {
+                    $resp = read_json_file($paths['resp'], null);
+                    @unlink($paths['resp']);
+                    $results[$idx] = is_array($resp) ? $resp : ['ok' => false, 'error' => 'Resposta invalida do QNAP'];
+                    unset($pending[$idx]);
+                }
+            }
+            if (count($pending) > 0) usleep(40000);
+        }
+        foreach ($pending as $idx => $paths) {
+            @unlink($paths['task']);
+            @unlink($paths['task'] . '.claimed');
+            $results[$idx] = ['ok' => false, 'bridge_timeout' => true, 'error' => 'Tempo esgotado na ponte QNAP.'];
+        }
+    }
+    ksort($results);
+    return $results;
+}
+
+function slx_rrmdir($dir) {
+    if (!is_dir($dir)) return;
+    $it = @scandir($dir);
+    if (!$it) { @rmdir($dir); return; }
+    foreach ($it as $entry) {
+        if ($entry === '.' || $entry === '..') continue;
+        $full = $dir . '/' . $entry;
+        if (is_link($full)) {
+            @unlink($full);
+        } elseif (is_dir($full)) {
+            slx_rrmdir($full);
+        } else {
+            @unlink($full);
+        }
+    }
+    @rmdir($dir);
+}
+
+function slx_archive_ext($filename) {
+    $low = strtolower((string)$filename);
+    foreach (['tar.gz', 'tar.bz2', 'tar.xz'] as $suf) {
+        if (substr($low, -strlen('.' . $suf)) === '.' . $suf) {
+            return $suf;
+        }
+    }
+    return strtolower((string)pathinfo($low, PATHINFO_EXTENSION));
+}
+
+function slx_archive_stem($filename) {
+    $name = (string)$filename;
+    $low = strtolower($name);
+    foreach (['.tar.gz', '.tar.bz2', '.tar.xz'] as $suf) {
+        if (substr($low, -strlen($suf)) === $suf && strlen($name) > strlen($suf)) {
+            return substr($name, 0, -strlen($suf));
+        }
+    }
+    $stem = (string)pathinfo($name, PATHINFO_FILENAME);
+    return $stem !== '' ? $stem : $name;
+}
+
+function slx_sanitize_archive_rel_parts($rawEntry) {
+    $s = str_replace('\\', '/', trim((string)$rawEntry, "\0"));
+    if ($s === '' || strpos($s, "\0") !== false) return null;
+    if (strlen($s) >= 2 && $s[1] === ':' && ctype_alpha($s[0])) return null;
+    $parts = explode('/', $s);
+    $clean = [];
+    foreach ($parts as $p) {
+        if ($p === '' || $p === '.') continue;
+        if ($p === '..' || strpos($p, '.slx_') === 0) return null;
+        if (preg_match('/[\/\\\\:*?"<>|]/', $p)) {
+            $p = preg_replace('/[\/\\\\:*?"<>|]+/', '_', $p);
+        }
+        $clean[] = $p;
+    }
+    return count($clean) > 0 ? $clean : null;
+}
+
+function slx_is_rel_denied($relNorm, $denyList) {
+    $rn = rtrim((string)$relNorm, '/') ?: '/';
+    foreach ((array)$denyList as $d) {
+        $dn = rtrim((string)$d, '/');
+        if ($dn !== '' && ($rn === $dn || strpos($rn, $dn . '/') === 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function slx_qnap_upload_local_file($localFile, $destDir, $filename) {
+    $upId = 'up_' . bin2hex(random_bytes(8));
+    $safe = preg_replace('/[^a-zA-Z0-9._\-]/', '_', (string)$filename);
+    $tmpUp = UPLOAD_DIR . '/' . $upId . '_' . $safe;
+    if (!@copy($localFile, $tmpUp)) {
+        return ['ok' => false, 'error' => 'Falha ao preparar envio para o QNAP.'];
+    }
+    $res = call_qnap_bridge('upload_pull', [
+        'up_id' => $upId,
+        'filename' => $filename,
+        'target_path' => $destDir
+    ], 90);
+    if (empty($res['ok'])) {
+        @unlink($tmpUp);
+    }
+    return $res;
+}
+
+function slx_qnap_check_dir_item_map($dirPath) {
+    $res = call_qnap_bridge('list_dir', ['path' => $dirPath, 'show_hidden' => false], 20);
+    if (empty($res['ok'])) return null;
+    $map = [];
+    foreach ($res['items'] ?? [] as $it) {
+        $map[$it['name']] = $it;
+    }
+    return $map;
+}
+
+function slx_qnap_push_stage_tree($stageDir, $targetRelDir, $denyList, $overwrite = true) {
+    $relDirsByDepth = [];
+    $filesToPush = [];
+
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($stageDir, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::SELF_FIRST
+    );
+    $baseLen = strlen(rtrim($stageDir, '/\\')) + 1;
+    foreach ($it as $entry) {
+        if ($entry->isLink()) continue;
+        $fullPath = $entry->getPathname();
+        $relUnix = str_replace('\\', '/', substr($fullPath, $baseLen));
+        $parts = slx_sanitize_archive_rel_parts($relUnix);
+        if ($parts === null) continue;
+        $qnapFullRel = rtrim($targetRelDir, '/') . '/' . implode('/', $parts);
+        if (slx_is_rel_denied($qnapFullRel, $denyList)) continue;
+
+        if ($entry->isDir()) {
+            $depth = count($parts);
+            $relDirsByDepth[$depth][] = $parts;
+        } elseif ($entry->isFile()) {
+            $parentParts = array_slice($parts, 0, -1);
+            $parentRel = count($parentParts) ? (rtrim($targetRelDir, '/') . '/' . implode('/', $parentParts)) : $targetRelDir;
+            $filesToPush[] = [
+                'local' => $fullPath,
+                'target_dir' => $parentRel,
+                'name' => end($parts),
+                'size' => (int)$entry->getSize()
+            ];
+        }
+    }
+
+    ksort($relDirsByDepth);
+    $dirsCreated = 0;
+    $createdRelDirs = [$targetRelDir];
+    foreach ($relDirsByDepth as $dirLists) {
+        $reqs = [];
+        $seen = [];
+        foreach ($dirLists as $parts) {
+            $name = end($parts);
+            $parentParts = array_slice($parts, 0, -1);
+            $parentRel = count($parentParts) ? (rtrim($targetRelDir, '/') . '/' . implode('/', $parentParts)) : $targetRelDir;
+            $fullRel = rtrim($parentRel, '/') . '/' . $name;
+            if (isset($seen[$fullRel])) continue;
+            $seen[$fullRel] = true;
+            $reqs[] = ['action' => 'mkdir', 'payload' => ['path' => $parentRel, 'name' => $name]];
+            $createdRelDirs[] = $fullRel;
+        }
+        $batchRes = call_qnap_bridge_batch($reqs, 40);
+        foreach ($batchRes as $r) {
+            if (!empty($r['ok'])) {
+                $dirsCreated++;
+            } else {
+                $err = strtolower((string)($r['error'] ?? ''));
+                if (strpos($err, 'ja existe') === false) {
+                    return ['ok' => false, 'error' => $r['error'] ?? 'Falha ao criar subpasta no QNAP.'];
+                }
+            }
+        }
+    }
+
+    $existingByDir = [];
+    if (!$overwrite) {
+        foreach (array_unique(array_column($filesToPush, 'target_dir')) as $td) {
+            $existingByDir[$td] = slx_qnap_check_dir_item_map($td) ?? [];
+        }
+    }
+
+    $filteredFiles = [];
+    foreach ($filesToPush as $fp) {
+        if (!$overwrite && isset($existingByDir[$fp['target_dir']][$fp['name']])) {
+            continue;
+        }
+        $filteredFiles[] = $fp;
+    }
+
+    $filesSent = 0;
+    $totalBytes = 0;
+    foreach (array_chunk($filteredFiles, 5) as $chunk) {
+        $reqs = [];
+        $stagedUploads = [];
+        foreach ($chunk as $fp) {
+            $upId = 'up_' . bin2hex(random_bytes(8));
+            $safe = preg_replace('/[^a-zA-Z0-9._\-]/', '_', $fp['name']);
+            $tmpUp = UPLOAD_DIR . '/' . $upId . '_' . $safe;
+            if (!@copy($fp['local'], $tmpUp)) {
+                foreach ($stagedUploads as $su) @unlink($su);
+                return ['ok' => false, 'error' => 'Falha ao preparar arquivo extraido no servidor.'];
+            }
+            $stagedUploads[] = $tmpUp;
+            $reqs[] = [
+                'action' => 'upload_pull',
+                'payload' => ['up_id' => $upId, 'filename' => $fp['name'], 'target_path' => $fp['target_dir']]
+            ];
+        }
+        $batchRes = call_qnap_bridge_batch($reqs, 75);
+        foreach ($stagedUploads as $su) {
+            if (file_exists($su)) @unlink($su);
+        }
+        foreach ($batchRes as $idx => $r) {
+            if (empty($r['ok'])) {
+                return ['ok' => false, 'error' => $r['error'] ?? ('Falha ao gravar arquivo ' . ($chunk[$idx]['name'] ?? '') . ' no QNAP.')];
+            }
+            $filesSent++;
+            $totalBytes += (int)($chunk[$idx]['size'] ?? 0);
+        }
+    }
+
+    foreach (array_unique($createdRelDirs) as $d) {
+        invalidate_dir_cache($d);
+    }
+    return [
+        'ok' => true,
+        'mode' => 'gateway_fallback',
+        'dest' => $targetRelDir,
+        'extracted_files' => $filesSent,
+        'dirs_created' => $dirsCreated,
+        'size' => $totalBytes
+    ];
+}
+
+function slx_safe_extract_zip_to_stage($zipPath, $stageDir, $targetRelDir, $denyList) {
+    if (!class_exists('ZipArchive')) {
+        return ['ok' => false, 'error' => 'Extensao ZipArchive indisponivel no gateway PHP.'];
+    }
+    $za = new ZipArchive();
+    if ($za->open($zipPath) !== true) {
+        return ['ok' => false, 'error' => 'Arquivo ZIP invalido ou corrompido.'];
+    }
+    $maxFiles = 15000;
+    $maxBytes = 1500 * 1024 * 1024;
+    $totBytes = 0;
+    $cnt = $za->numFiles;
+    if ($cnt > $maxFiles) {
+        $za->close();
+        return ['ok' => false, 'error' => 'Arquivo ZIP excede o limite de seguranca (15.000 itens).'];
+    }
+    for ($i = 0; $i < $cnt; $i++) {
+        $st = $za->statIndex($i);
+        if (!$st) continue;
+        $opsys = 0;
+        $attr = 0;
+        if (method_exists($za, 'getExternalAttributesIndex') && $za->getExternalAttributesIndex($i, $opsys, $attr)) {
+            if ($opsys === ZipArchive::OPSYS_UNIX && (($attr >> 16) & 0170000) === 0120000) {
+                continue;
+            }
+        }
+        $rawName = (string)$st['name'];
+        $parts = slx_sanitize_archive_rel_parts($rawName);
+        if ($parts === null) continue;
+        $qnapFullRel = rtrim($targetRelDir, '/') . '/' . implode('/', $parts);
+        if (slx_is_rel_denied($qnapFullRel, $denyList)) continue;
+
+        $isDir = (substr(str_replace('\\', '/', $rawName), -1) === '/');
+        $outPath = $stageDir . '/' . implode('/', $parts);
+        if ($isDir) {
+            if (!is_dir($outPath)) @mkdir($outPath, 0750, true);
+        } else {
+            $totBytes += (int)($st['size'] ?? 0);
+            if ($totBytes > $maxBytes) {
+                $za->close();
+                return ['ok' => false, 'error' => 'Conteudo excede o limite de 1,5 GB para extracao via gateway.'];
+            }
+            $parent = dirname($outPath);
+            if (!is_dir($parent)) @mkdir($parent, 0750, true);
+            $stream = $za->getStream($st['name']);
+            if (!$stream) {
+                $za->close();
+                return ['ok' => false, 'error' => 'Nao foi possivel ler "' . $rawName . '" (ZIP possivelmente protegido por senha).'];
+            }
+            $outFp = @fopen($outPath, 'wb');
+            if (!$outFp) {
+                fclose($stream);
+                $za->close();
+                return ['ok' => false, 'error' => 'Falha ao gravar arquivo temporario no gateway.'];
+            }
+            stream_copy_to_stream($stream, $outFp);
+            fclose($stream);
+            fclose($outFp);
+        }
+    }
+    $za->close();
+    return ['ok' => true];
+}
+
+function slx_gateway_compress_fallback($cleanSources, $destDir, $archiveName, $format, $overwrite, $denyList) {
+    $destMap = slx_qnap_check_dir_item_map($destDir);
+    if (is_array($destMap) && isset($destMap[$archiveName])) {
+        if (!empty($destMap[$archiveName]['is_dir'])) {
+            return ['ok' => false, 'code' => 409, 'error' => "Ja existe uma pasta com o nome '{$archiveName}'."];
+        }
+        if (!$overwrite) {
+            return ['ok' => false, 'code' => 409, 'error' => "Ja existe um arquivo '{$archiveName}' nesta pasta."];
+        }
+    }
+
+    $workDir = DOWNLOAD_DIR . '/slx_cmp_' . bin2hex(random_bytes(6));
+    $stageDir = $workDir . '/stage';
+    @mkdir($stageDir, 0750, true);
+    $cleanupFiles = [];
+    try {
+        $sourceIsDir = [];
+        foreach ($cleanSources as $s) {
+            $parentMap = slx_qnap_check_dir_item_map(normalize_rel_path(dirname($s)));
+            $b = basename($s);
+            $sourceIsDir[$s] = (is_array($parentMap) && isset($parentMap[$b])) ? !empty($parentMap[$b]['is_dir']) : false;
+        }
+
+        if (count($cleanSources) === 1 && $format === 'zip' && !empty($sourceIsDir[$cleanSources[0]])) {
+            $fetched = fetch_qnap_file($cleanSources[0], false);
+            if (empty($fetched['ok'])) {
+                return ['ok' => false, 'code' => 400, 'error' => $fetched['error'] ?? 'Falha ao obter pasta do QNAP.'];
+            }
+            if (!empty($fetched['cleanup'])) $cleanupFiles[] = $fetched['file'];
+            $upRes = slx_qnap_upload_local_file($fetched['file'], $destDir, $archiveName);
+            if (empty($upRes['ok'])) {
+                return ['ok' => false, 'code' => 502, 'error' => $upRes['error'] ?? 'Falha ao enviar ZIP ao QNAP.'];
+            }
+            $fsize = (int)(@filesize($fetched['file']) ?: 0);
+            invalidate_dir_cache($destDir);
+            invalidate_inline_cache(rtrim($destDir, '/') . '/' . $archiveName);
+            return [
+                'ok' => true,
+                'mode' => 'gateway_fallback',
+                'path' => rtrim($destDir, '/') . '/' . $archiveName,
+                'name' => $archiveName,
+                'size' => $fsize
+            ];
+        }
+
+        foreach ($cleanSources as $s) {
+            $fetched = fetch_qnap_file($s, false);
+            if (empty($fetched['ok'])) {
+                return ['ok' => false, 'code' => 400, 'error' => $fetched['error'] ?? "Falha ao ler '$s'."];
+            }
+            if (!empty($fetched['cleanup'])) $cleanupFiles[] = $fetched['file'];
+            $base = basename($s);
+            if (!empty($sourceIsDir[$s])) {
+                $extRes = slx_safe_extract_zip_to_stage($fetched['file'], $stageDir, $destDir, $denyList);
+                if (empty($extRes['ok'])) return $extRes + ['code' => 400];
+            } else {
+                @copy($fetched['file'], $stageDir . '/' . $base);
+            }
+        }
+
+        $outArchive = $workDir . '/' . $archiveName;
+        $filesAdded = 0;
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($stageDir, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::SELF_FIRST
+        );
+        $baseLen = strlen(rtrim($stageDir, '/\\')) + 1;
+
+        if ($format === 'zip') {
+            if (!class_exists('ZipArchive')) {
+                return ['ok' => false, 'code' => 500, 'error' => 'ZipArchive indisponivel no gateway.'];
+            }
+            $za = new ZipArchive();
+            if ($za->open($outArchive, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+                return ['ok' => false, 'code' => 500, 'error' => 'Falha ao criar arquivo ZIP.'];
+            }
+            foreach ($it as $entry) {
+                $relUnix = str_replace('\\', '/', substr($entry->getPathname(), $baseLen));
+                if ($entry->isDir()) {
+                    $za->addEmptyDir($relUnix);
+                } elseif ($entry->isFile()) {
+                    $za->addFile($entry->getPathname(), $relUnix);
+                    $filesAdded++;
+                }
+            }
+            $za->close();
+        } else {
+            if (!class_exists('PharData')) {
+                return ['ok' => false, 'code' => 500, 'error' => 'PharData indisponivel no gateway.'];
+            }
+            $tarPath = $workDir . '/archive.tar';
+            $phar = new PharData($tarPath);
+            $phar->buildFromDirectory($stageDir);
+            $gzPhar = $phar->compress(Phar::GZ);
+            unset($gzPhar, $phar);
+            $gzFile = $tarPath . '.gz';
+            if (!file_exists($gzFile)) {
+                return ['ok' => false, 'code' => 500, 'error' => 'Falha ao gerar arquivo .tar.gz.'];
+            }
+            @rename($gzFile, $outArchive);
+            @unlink($tarPath);
+            foreach ($it as $entry) {
+                if ($entry->isFile()) $filesAdded++;
+            }
+        }
+
+        if (!file_exists($outArchive)) {
+            return ['ok' => false, 'code' => 500, 'error' => 'Arquivo compactado vazio ou nao gerado.'];
+        }
+        $upRes = slx_qnap_upload_local_file($outArchive, $destDir, $archiveName);
+        if (empty($upRes['ok'])) {
+            return ['ok' => false, 'code' => 502, 'error' => $upRes['error'] ?? 'Falha ao gravar arquivo no QNAP.'];
+        }
+        $fsize = (int)(@filesize($outArchive) ?: 0);
+        invalidate_dir_cache($destDir);
+        invalidate_inline_cache(rtrim($destDir, '/') . '/' . $archiveName);
+        return [
+            'ok' => true,
+            'mode' => 'gateway_fallback',
+            'path' => rtrim($destDir, '/') . '/' . $archiveName,
+            'name' => $archiveName,
+            'size' => $fsize,
+            'files_count' => $filesAdded
+        ];
+    } finally {
+        foreach ($cleanupFiles as $cf) {
+            if (file_exists($cf)) @unlink($cf);
+        }
+        slx_rrmdir($workDir);
+    }
+}
+
+function slx_gateway_extract_fallback($archivePath, $baseDest, $mode, $subName, $overwrite, $denyList) {
+    $archName = basename($archivePath);
+    $ext = slx_archive_ext($archName);
+    if (!in_array($ext, ['zip', 'tar', 'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'gz'], true)) {
+        return [
+            'ok' => false,
+            'code' => 422,
+            'error' => "Para descompactar arquivos .{$ext} diretamente no servidor, atualize o agente no QNAP (192.168.15.44) executando Atualizar_Agente_QNAP.bat na rede do NAS. Arquivos .zip e .tar.gz funcionam imediatamente."
+        ];
+    }
+
+    $targetRelDir = $baseDest;
+    if ($mode === 'subfolder') {
+        $targetRelDir = rtrim($baseDest, '/') . '/' . $subName;
+        $baseMap = slx_qnap_check_dir_item_map($baseDest);
+        if (is_array($baseMap) && isset($baseMap[$subName]) && empty($baseMap[$subName]['is_dir'])) {
+            return ['ok' => false, 'code' => 409, 'error' => "Ja existe um arquivo com o nome '{$subName}' no destino."];
+        }
+        if (!is_array($baseMap) || !isset($baseMap[$subName])) {
+            $mkRes = call_qnap_bridge('mkdir', ['path' => $baseDest, 'name' => $subName], 20);
+            if (empty($mkRes['ok']) && strpos(strtolower((string)($mkRes['error'] ?? '')), 'ja existe') === false) {
+                return ['ok' => false, 'code' => 400, 'error' => $mkRes['error'] ?? 'Falha ao criar pasta de extracao.'];
+            }
+        }
+    }
+
+    $workDir = DOWNLOAD_DIR . '/slx_ext_' . bin2hex(random_bytes(6));
+    $stageDir = $workDir . '/stage';
+    @mkdir($stageDir, 0750, true);
+    $dlFile = '';
+    try {
+        $fetched = fetch_qnap_file($archivePath, false);
+        if (empty($fetched['ok'])) {
+            return ['ok' => false, 'code' => 404, 'error' => $fetched['error'] ?? 'Arquivo compactado nao encontrado no QNAP.'];
+        }
+        if (!empty($fetched['cleanup'])) $dlFile = $fetched['file'];
+
+        if ($ext === 'zip') {
+            $extRes = slx_safe_extract_zip_to_stage($fetched['file'], $stageDir, $targetRelDir, $denyList);
+            if (empty($extRes['ok'])) return $extRes + ['code' => 400];
+        } elseif ($ext === 'gz') {
+            $stem = slx_archive_stem($archName);
+            $parts = slx_sanitize_archive_rel_parts($stem);
+            if ($parts === null) return ['ok' => false, 'code' => 400, 'error' => 'Nome de saida invalido.'];
+            $gz = @gzopen($fetched['file'], 'rb');
+            if (!$gz) return ['ok' => false, 'code' => 400, 'error' => 'Falha ao abrir arquivo .gz.'];
+            $outF = @fopen($stageDir . '/' . end($parts), 'wb');
+            while (!gzeof($gz)) {
+                fwrite($outF, gzread($gz, 65536));
+            }
+            gzclose($gz);
+            fclose($outF);
+        } else {
+            if (!class_exists('PharData')) {
+                return ['ok' => false, 'code' => 500, 'error' => 'PharData indisponivel no gateway.'];
+            }
+            $namedArch = $workDir . '/archive.' . $ext;
+            if (!@copy($fetched['file'], $namedArch)) {
+                return ['ok' => false, 'code' => 500, 'error' => 'Falha ao preparar arquivo TAR temporario.'];
+            }
+            $phar = new PharData($namedArch);
+            $pIt = new RecursiveIteratorIterator($phar, RecursiveIteratorIterator::SELF_FIRST);
+            $maxFiles = 15000;
+            $maxBytes = 1500 * 1024 * 1024;
+            $cnt = 0;
+            $totBytes = 0;
+            foreach ($pIt as $entry) {
+                if ($entry->isLink()) continue;
+                $subPath = str_replace('\\', '/', $pIt->getSubPathName());
+                $parts = slx_sanitize_archive_rel_parts($subPath);
+                if ($parts === null) continue;
+                $qnapFullRel = rtrim($targetRelDir, '/') . '/' . implode('/', $parts);
+                if (slx_is_rel_denied($qnapFullRel, $denyList)) continue;
+                $outPath = $stageDir . '/' . implode('/', $parts);
+                if ($entry->isDir()) {
+                    if (!is_dir($outPath)) @mkdir($outPath, 0750, true);
+                } elseif ($entry->isFile()) {
+                    $cnt++;
+                    $totBytes += (int)$entry->getSize();
+                    if ($cnt > $maxFiles || $totBytes > $maxBytes) {
+                        return ['ok' => false, 'code' => 400, 'error' => 'Arquivo excede limites de seguranca do gateway.'];
+                    }
+                    $parent = dirname($outPath);
+                    if (!is_dir($parent)) @mkdir($parent, 0750, true);
+                    @copy($entry->getPathname(), $outPath);
+                }
+            }
+        }
+
+        $pushRes = slx_qnap_push_stage_tree($stageDir, $targetRelDir, $denyList, $overwrite);
+        if (!empty($pushRes['ok'])) {
+            invalidate_dir_cache($baseDest);
+            invalidate_dir_cache($targetRelDir);
+        }
+        return $pushRes + ['code' => !empty($pushRes['ok']) ? 200 : 400];
+    } catch (Throwable $e) {
+        return ['ok' => false, 'code' => 400, 'error' => 'Falha ao extrair arquivo: ' . $e->getMessage()];
+    } finally {
+        if ($dlFile !== '' && file_exists($dlFile)) @unlink($dlFile);
+        slx_rrmdir($workDir);
+    }
 }

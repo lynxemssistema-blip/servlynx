@@ -385,7 +385,11 @@ code { background: #eef1f7; padding: 2px 6px; border-radius: 4px; font-family: C
 .file-name-wrap { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .file-name-text { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 .file-sub-mobile { display: none; font-size: 11px; color: var(--text-muted); margin-top: 2px; }
-.file-ico { font-size: 19px; width: 24px; text-align: center; flex-shrink: 0; }
+.file-ico {
+  width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 19px; flex-shrink: 0;
+}
+.ft-svg { width: 100%; height: 100%; display: block; }
 .col-size { text-align: right; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .col-date, .col-type { color: var(--text-muted); }
 .col-actions { width: 44px; text-align: right; }
@@ -421,6 +425,7 @@ code { background: #eef1f7; padding: 2px 6px; border-radius: 4px; font-family: C
 }
 .file-card-top button { pointer-events: auto; }
 .file-card-ico { font-size: 42px; margin-bottom: 6px; line-height: 1; height: 76px; display: flex; align-items: center; justify-content: center; }
+.file-card-ico .ft-svg { width: 52px; height: 52px; }
 .file-card-thumb-wrap {
   width: 100%; height: 84px; margin-bottom: 6px; border-radius: 6px; overflow: hidden;
   background: #f1f5f9; border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;
@@ -609,7 +614,11 @@ code { background: #eef1f7; padding: 2px 6px; border-radius: 4px; font-family: C
 }
 .details-content { padding: 16px; }
 .details-empty { color: var(--text-muted); text-align: center; margin-top: 40px; }
-.details-preview-icon { font-size: 56px; text-align: center; margin: 12px 0; }
+.details-preview-icon {
+  font-size: 56px; text-align: center; margin: 12px auto;
+  width: 64px; height: 64px; display: flex; align-items: center; justify-content: center;
+}
+.details-preview-icon .ft-svg { width: 64px; height: 64px; }
 .details-preview-img { max-width: 100%; max-height: 180px; border-radius: 6px; display: block; margin: 0 auto 12px; border: 1px solid var(--border); }
 .details-kv { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px; }
 .details-row { display: flex; justify-content: space-between; gap: 8px; padding: 5px 0; font-size: 12px; }
