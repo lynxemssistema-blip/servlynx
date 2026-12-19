@@ -503,34 +503,39 @@ function slx_dav_lock_key($path) {
     return strtolower(normalize_rel_path($path));
 }
 
-function dav_locks_get($path) {
-    return slx_dav_locks_with_lock(function () use ($path) {
-        $now = time();
-        $locks = read_json_file(DAV_LOCKS_FILE, []);
-        $dirty = false;
-        foreach ($locks as $k => $lv) {
-            if ((int)($lv['expires_at'] ?? 0) <= $now) {
-                unset($locks[$k]);
-                $dirty = true;
-            }
+function slx_dav_prune_expired_locks(&$locks, $now = null) {
+    $now = $now ?? time();
+    $dirty = false;
+    foreach ($locks as $k => $lv) {
+        if ((int)($lv['expires_at'] ?? 0) <= $now) {
+            unset($locks[$k]);
+            $dirty = true;
         }
-        if ($dirty) write_json_file(DAV_LOCKS_FILE, $locks);
-        $key = slx_dav_lock_key($path);
-        return isset($locks[$key]) ? $locks[$key] : null;
+    }
+    return $dirty;
+}
+
+function dav_locks_get_all() {
+    return slx_dav_locks_with_lock(function () {
+        $locks = read_json_file(DAV_LOCKS_FILE, []);
+        if (slx_dav_prune_expired_locks($locks)) {
+            write_json_file(DAV_LOCKS_FILE, $locks);
+        }
+        return is_array($locks) ? $locks : [];
     });
+}
+
+function dav_locks_get($path) {
+    $locks = dav_locks_get_all();
+    $key = slx_dav_lock_key($path);
+    return isset($locks[$key]) ? $locks[$key] : null;
 }
 
 function dav_locks_acquire($path, $user, $requestedToken = '', $ttl = 3600) {
     return slx_dav_locks_with_lock(function () use ($path, $user, $requestedToken, $ttl) {
         $now = time();
         $locks = read_json_file(DAV_LOCKS_FILE, []);
-        $dirty = false;
-        foreach ($locks as $k => $lv) {
-            if ((int)($lv['expires_at'] ?? 0) <= $now) {
-                unset($locks[$k]);
-                $dirty = true;
-            }
-        }
+        $dirty = slx_dav_prune_expired_locks($locks, $now);
         $key = slx_dav_lock_key($path);
         $uid = (string)($user['id'] ?? '');
         $existing = $locks[$key] ?? null;
@@ -735,7 +740,7 @@ function cleanup_old_bridge_files() {
         if (!$files) continue;
         foreach ($files as $f) {
             $base = basename($f);
-            $ttl = (strpos($base, 'inline_cache_') === 0) ? 3600 : 180;
+            $ttl = (strpos($base, 'inline_cache_') === 0) ? 21600 : 180;
             if (@filemtime($f) < ($now - $ttl)) {
                 @unlink($f);
             }
@@ -851,54 +856,206 @@ function invalidate_inline_cache($path) {
     if (file_exists($meta)) @unlink($meta);
 }
 
-function invalidate_dir_cache($dirPath) {
+function slx_dir_cache_file($dirPath, $showHidden = false) {
     $norm = normalize_rel_path($dirPath);
-    foreach (['', '|hidden'] as $suffix) {
-        $f = DATA_DIR . '/dir_cache_' . md5($norm . $suffix) . '.json';
-        if (file_exists($f)) @unlink($f);
+    return DATA_DIR . '/dir_cache_' . md5($norm . ($showHidden ? '|hidden' : '')) . '.json';
+}
+
+function slx_dir_cache_with_lock($dirPath, $showHidden, $callback) {
+    if (!is_dir(DATA_DIR)) @mkdir(DATA_DIR, 0750, true);
+    $norm = normalize_rel_path($dirPath);
+    $lockPath = DATA_DIR . '/dir_cache_' . md5($norm . ($showHidden ? '|hidden' : '')) . '.lock';
+    $fp = @fopen($lockPath, 'c');
+    if ($fp) @flock($fp, LOCK_EX);
+    try {
+        return $callback(slx_dir_cache_file($norm, $showHidden));
+    } finally {
+        if ($fp) {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
+        }
     }
 }
 
+function invalidate_dir_cache($dirPath) {
+    $norm = normalize_rel_path($dirPath);
+    foreach ([false, true] as $showHidden) {
+        slx_dir_cache_with_lock($norm, $showHidden, function ($f) {
+            if (file_exists($f)) @unlink($f);
+        });
+    }
+}
+
+function slx_mutate_dir_cache_items($dirPath, $mutator) {
+    $norm = normalize_rel_path($dirPath);
+    foreach ([false, true] as $showHidden) {
+        slx_dir_cache_with_lock($norm, $showHidden, function ($f) use ($norm, $mutator) {
+            $cached = read_json_file($f, null);
+            if (!is_array($cached) || !isset($cached['items']) || !is_array($cached['items'])) {
+                return;
+            }
+            $nextItems = $mutator($cached['items'], $norm);
+            if ($nextItems !== null) {
+                $cached['items'] = $nextItems;
+                write_json_file($f, $cached);
+            }
+        });
+    }
+}
+
+function upsert_dir_cache_entry($dirPath, $name, $isDir = false, $size = 0, $mtime = null) {
+    $targetName = trim((string)$name);
+    if ($targetName === '') return;
+    $ts = ($mtime !== null) ? (int)$mtime : time();
+    slx_mutate_dir_cache_items($dirPath, function ($items, $norm) use ($targetName, $isDir, $size, $ts) {
+        $itemPath = ($norm === '/' ? '' : $norm) . '/' . $targetName;
+        $ext = $isDir ? '' : strtolower((string)pathinfo($targetName, PATHINFO_EXTENSION));
+        $newEntry = [
+            'name' => $targetName,
+            'path' => $itemPath,
+            'is_dir' => (bool)$isDir,
+            'is_share' => ($norm === '/' && $isDir),
+            'size' => $isDir ? 0 : (int)$size,
+            'mtime' => $ts,
+            'ext' => $ext,
+            'mode' => $isDir ? 'drwxr-xr-x' : '-rw-r--r--'
+        ];
+        $replaced = false;
+        foreach ($items as $idx => $it) {
+            if (strcasecmp((string)($it['name'] ?? ''), $targetName) === 0) {
+                $items[$idx] = array_merge($it, $newEntry, ['name' => $targetName, 'path' => $itemPath]);
+                $replaced = true;
+                break;
+            }
+        }
+        if (!$replaced) {
+            $items[] = $newEntry;
+        }
+        return array_values($items);
+    });
+}
+
+function remove_dir_cache_entry($dirPath, $name) {
+    $targetName = trim((string)$name);
+    if ($targetName === '') return;
+    slx_mutate_dir_cache_items($dirPath, function ($items) use ($targetName) {
+        $out = [];
+        foreach ($items as $it) {
+            if (strcasecmp((string)($it['name'] ?? ''), $targetName) !== 0) {
+                $out[] = $it;
+            }
+        }
+        return $out;
+    });
+}
+
+function seed_inline_cache($path, $sourceFileOrBytes, $isFilePath = true, $filename = '', $mime = '', $srcMtime = null) {
+    $norm = normalize_rel_path($path);
+    list($cacheBin, $cacheMeta, $lockFile) = inline_cache_paths($norm);
+    $fname = $filename !== '' ? $filename : basename($norm);
+    $detMime = detect_media_mime($fname, $mime ?: 'application/octet-stream');
+    $lockFp = @fopen($lockFile, 'c');
+    if ($lockFp) @flock($lockFp, LOCK_EX);
+    $ok = false;
+    try {
+        if ($isFilePath) {
+            if (!is_string($sourceFileOrBytes) || !file_exists($sourceFileOrBytes)) return false;
+            $ok = @rename($sourceFileOrBytes, $cacheBin);
+            if (!$ok) {
+                $ok = @copy($sourceFileOrBytes, $cacheBin);
+                if ($ok) @unlink($sourceFileOrBytes);
+            }
+        } else {
+            $ok = (@file_put_contents($cacheBin, (string)$sourceFileOrBytes, LOCK_EX) !== false);
+        }
+        if ($ok && file_exists($cacheBin)) {
+            $now = time();
+            write_json_file($cacheMeta, [
+                'path' => $norm,
+                'filename' => $fname,
+                'mime' => $detMime,
+                'size' => @filesize($cacheBin) ?: 0,
+                'src_mtime' => ($srcMtime !== null) ? (int)$srcMtime : $now,
+                'cached_at' => $now
+            ]);
+            return true;
+        }
+    } finally {
+        if ($lockFp) {
+            @flock($lockFp, LOCK_UN);
+            @fclose($lockFp);
+        }
+    }
+    return false;
+}
+
 /**
- * Busca arquivo do QNAP (com cache de 15min quando $useCache=true para Range/streaming rapido).
+ * Check whether an already-cached inline binary is fresh against optional QNAP size/mtime hints.
+ */
+function slx_is_inline_cache_fresh($cacheBin, $cacheMeta, $ttl = 21600, $expectedSize = null, $expectedMtime = null) {
+    if (!file_exists($cacheBin) || !file_exists($cacheMeta)) return false;
+    $age = time() - (int)@filemtime($cacheBin);
+    if ($age > $ttl) return false;
+    $meta = read_json_file($cacheMeta, null);
+    if (!is_array($meta)) return false;
+    $actualSize = @filesize($cacheBin);
+    if ($actualSize === false) return false;
+    if ($expectedSize !== null && (int)$actualSize !== (int)$expectedSize) return false;
+    if ($expectedMtime !== null && isset($meta['src_mtime']) && (int)$meta['src_mtime'] > 0) {
+        if ((int)$meta['src_mtime'] < (int)$expectedMtime) return false;
+    }
+    return $meta;
+}
+
+/**
+ * Busca arquivo do QNAP (com cache de 6h quando $useCache=true para Range/WebDAV rapido).
  * Retorna ['ok' => true, 'file' => ..., 'filename' => ..., 'mime' => ..., 'cleanup' => bool]
  */
-function fetch_qnap_file($path, $useCache = false, $forceRefresh = false) {
+function fetch_qnap_file($path, $useCache = false, $forceRefresh = false, $expectedSize = null, $expectedMtime = null) {
     $norm = normalize_rel_path($path);
     if ($useCache) {
         list($cacheBin, $cacheMeta, $lockFile) = inline_cache_paths($norm);
         $lockFp = @fopen($lockFile, 'c');
         if ($lockFp) @flock($lockFp, LOCK_EX);
 
-        if (!$forceRefresh && file_exists($cacheBin) && file_exists($cacheMeta) && (time() - @filemtime($cacheBin)) <= 3600) {
-            $meta = read_json_file($cacheMeta, []);
-            if ($lockFp) { @flock($lockFp, LOCK_UN); @fclose($lockFp); }
-            return [
-                'ok' => true,
-                'file' => $cacheBin,
-                'filename' => $meta['filename'] ?? basename($norm),
-                'mime' => detect_media_mime($meta['filename'] ?? $norm, $meta['mime'] ?? 'application/octet-stream'),
-                'cleanup' => false
-            ];
+        if (!$forceRefresh) {
+            $meta = slx_is_inline_cache_fresh($cacheBin, $cacheMeta, 21600, $expectedSize, $expectedMtime);
+            if (is_array($meta)) {
+                if ($lockFp) { @flock($lockFp, LOCK_UN); @fclose($lockFp); }
+                return [
+                    'ok' => true,
+                    'file' => $cacheBin,
+                    'filename' => $meta['filename'] ?? basename($norm),
+                    'mime' => detect_media_mime($meta['filename'] ?? $norm, $meta['mime'] ?? 'application/octet-stream'),
+                    'src_mtime' => (int)($meta['src_mtime'] ?? @filemtime($cacheBin)),
+                    'cleanup' => false
+                ];
+            }
         }
 
         $dlId = 'dl_' . bin2hex(random_bytes(8));
-        $res = call_qnap_bridge('download_push', ['dl_id' => $dlId, 'path' => $norm], 55);
+        $res = call_qnap_bridge('download_push', ['dl_id' => $dlId, 'path' => $norm], 45);
         $binFile = DOWNLOAD_DIR . '/' . $dlId . '.bin';
         if (empty($res['ok']) || !file_exists($binFile)) {
             if (file_exists($binFile)) @unlink($binFile);
             if ($lockFp) { @flock($lockFp, LOCK_UN); @fclose($lockFp); }
-            return ['ok' => false, 'error' => $res['error'] ?? 'Arquivo nao encontrado.'];
+            return [
+                'ok' => false,
+                'bridge_timeout' => !empty($res['bridge_timeout']),
+                'error' => $res['error'] ?? 'Arquivo nao encontrado.'
+            ];
         }
 
         $filename = $res['filename'] ?? basename($norm);
         $mime = detect_media_mime($filename, $res['mime'] ?? 'application/octet-stream');
+        $srcMtime = (int)($res['mtime'] ?? ($expectedMtime ?? time()));
         @rename($binFile, $cacheBin);
         write_json_file($cacheMeta, [
             'path' => $norm,
             'filename' => $filename,
             'mime' => $mime,
             'size' => @filesize($cacheBin) ?: 0,
+            'src_mtime' => $srcMtime,
             'cached_at' => time()
         ]);
         if ($lockFp) { @flock($lockFp, LOCK_UN); @fclose($lockFp); }
@@ -907,6 +1064,7 @@ function fetch_qnap_file($path, $useCache = false, $forceRefresh = false) {
             'file' => $cacheBin,
             'filename' => $filename,
             'mime' => $mime,
+            'src_mtime' => $srcMtime,
             'cleanup' => false
         ];
     }
@@ -916,7 +1074,11 @@ function fetch_qnap_file($path, $useCache = false, $forceRefresh = false) {
     $binFile = DOWNLOAD_DIR . '/' . $dlId . '.bin';
     if (empty($res['ok']) || !file_exists($binFile)) {
         if (file_exists($binFile)) @unlink($binFile);
-        return ['ok' => false, 'error' => $res['error'] ?? 'Arquivo nao encontrado.'];
+        return [
+            'ok' => false,
+            'bridge_timeout' => !empty($res['bridge_timeout']),
+            'error' => $res['error'] ?? 'Arquivo nao encontrado.'
+        ];
     }
     $filename = $res['filename'] ?? basename($norm);
     $mime = detect_media_mime($filename, $res['mime'] ?? 'application/octet-stream');
@@ -925,11 +1087,12 @@ function fetch_qnap_file($path, $useCache = false, $forceRefresh = false) {
         'file' => $binFile,
         'filename' => $filename,
         'mime' => $mime,
+        'src_mtime' => (int)($res['mtime'] ?? time()),
         'cleanup' => true
     ];
 }
 
-function serve_file_with_range($filePath, $mime, $filename, $inline = true, $cleanup = false, $cacheControl = null) {
+function serve_file_with_range($filePath, $mime, $filename, $inline = true, $cleanup = false, $cacheControl = null, $overrideMtime = null, $overrideEtag = null) {
     $size = @filesize($filePath);
     if ($size === false) {
         http_response_code(404);
@@ -985,10 +1148,13 @@ function serve_file_with_range($filePath, $mime, $filename, $inline = true, $cle
     header('Accept-Ranges: bytes');
     header('Content-Disposition: ' . $disp . '; filename="' . $safeFilename . '"');
     header('Content-Length: ' . $length);
-    $mtime = @filemtime($filePath);
+    $mtime = ($overrideMtime !== null && (int)$overrideMtime > 0) ? (int)$overrideMtime : @filemtime($filePath);
     if ($mtime !== false) {
         header('Last-Modified: ' . gmdate('D, d M Y H:i:s', (int)$mtime) . ' GMT');
-        header('ETag: "' . md5($filename . ':' . $mtime . ':' . $size) . '"');
+        $etagVal = ($overrideEtag !== null && $overrideEtag !== '')
+            ? $overrideEtag
+            : ('"' . md5($filename . ':' . $mtime . ':' . $size) . '"');
+        header('ETag: ' . $etagVal);
     }
     $cc = ($cacheControl !== null)
         ? $cacheControl

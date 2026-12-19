@@ -1031,17 +1031,18 @@ if ($route === 'drive_installer') {
         '& reg.exe add $rk /v AcceptOfficeAndTahoeServers /t REG_DWORD /d 1 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v SupportLocking /t REG_DWORD /d 1 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v LocalServerTimeoutInSec /t REG_DWORD /d 15 /f 2>&1 | Out-Null',
-        '& reg.exe add $rk /v ServerNotFoundCacheLifeTimeInSec /t REG_DWORD /d 60 /f 2>&1 | Out-Null',
+        '& reg.exe add $rk /v ServerNotFoundCacheLifeTimeInSec /t REG_DWORD /d 5 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v ClientDebug /t REG_DWORD /d 0 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v ServiceDebug /t REG_DWORD /d 0 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v BasicAuthLevel /t REG_DWORD /d 1 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v FileSizeLimitInBytes /t REG_DWORD /d 4294967295 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v FileAttributesLimitInBytes /t REG_DWORD /d 67108864 /f 2>&1 | Out-Null',
         '& reg.exe add $rk /v SendReceiveTimeoutInSec /t REG_DWORD /d 300 /f 2>&1 | Out-Null',
-        '& reg.exe add $rk /v InternetServerTimeoutInSec /t REG_DWORD /d 120 /f 2>&1 | Out-Null',
+        '& reg.exe add $rk /v InternetServerTimeoutInSec /t REG_DWORD /d 300 /f 2>&1 | Out-Null',
         '& sc.exe config WebClient start= auto 2>&1 | Out-Null',
         '& net.exe stop WebClient /y 2>&1 | Out-Null',
-        '& net.exe start WebClient 2>&1 | Out-Null'
+        '& net.exe start WebClient 2>&1 | Out-Null',
+        'Start-Sleep -Seconds 2'
     ]);
     $elevatedWebClientB64 = slx_utf16le_base64($elevatedWebClientCmd);
     $uacWrapperPs = implode("\r\n", [
@@ -1065,12 +1066,12 @@ if ($route === 'drive_installer') {
             'if ($d.mode -eq "webdav") {',
             '  $svc = Get-Service WebClient -ErrorAction SilentlyContinue',
             '  $regP = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -ErrorAction SilentlyContinue',
-            '  $needUac = (-not $svc) -or ($svc.Status -ne "Running") -or (-not $regP.ServiceDll) -or ([uint32]$regP.FileSizeLimitInBytes -ne 4294967295) -or ([int]$regP.SendReceiveTimeoutInSec -lt 300)',
+            '  $needUac = (-not $svc) -or ($svc.Status -ne "Running") -or (-not $regP.ServiceDll) -or ([uint32]$regP.FileSizeLimitInBytes -ne 4294967295) -or ([int]$regP.SendReceiveTimeoutInSec -lt 300) -or ([int]$regP.InternetServerTimeoutInSec -lt 300) -or ([int]$regP.ServerNotFoundCacheLifeTimeInSec -gt 10)',
             '  if ($needUac -and $env:SLX_SKIP_UAC -ne "1") {',
             '    Write-Host "Configurando servico WebClient (4 GB + timeout 5 min)... Confirme o UAC se solicitado." -ForegroundColor Yellow',
             '    try {',
-            "      Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{$elevatedWebClientB64}' | Out-Null",
-            '      Start-Sleep -Seconds 2',
+            '      Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList \'-NoProfile\',\'-ExecutionPolicy\',\'Bypass\',\'-EncodedCommand\',\'' . $elevatedWebClientB64 . '\' | Out-Null',
+            '      Start-Sleep -Seconds 4',
             '    } catch {',
             '      Write-Host "Aviso: UAC nao confirmado; tentando montar com configuracao atual." -ForegroundColor Yellow',
             '    }',
@@ -1080,6 +1081,10 @@ if ($route === 'drive_installer') {
             '  & cmdkey /add:servlynx.lynxems.com.br ("/user:" + $d.login) ("/pass:" + $d.key) 2>$null | Out-Null',
             '  Write-Host "Conectando via WebDAV Seguro HTTPS..."',
             '  & net use "${ltr}:" "$($d.url)" ("/user:" + $d.login) "$($d.key)" /persistent:yes',
+            '  if ($LASTEXITCODE -ne 0) {',
+            '    Start-Sleep -Seconds 3',
+            '    & net use "${ltr}:" "$($d.url)" ("/user:" + $d.login) "$($d.key)" /persistent:yes',
+            '  }',
             '  if ($LASTEXITCODE -ne 0) {',
             '    Write-Host "Tentando caminho UNC SSL alternativo..." -ForegroundColor Yellow',
             '    & net use "${ltr}:" "$($d.unc)" ("/user:" + $d.login) "$($d.key)" /persistent:yes',
@@ -1103,9 +1108,15 @@ if ($route === 'drive_installer') {
         exit;
     }
 
+    $slxBatMarkerCmd = function (string $tag): string {
+        $ps = "\$c=[System.IO.File]::ReadAllText(\$env:SLX_BAT_SELF,[System.Text.Encoding]::UTF8);\$s='###SLX_'+'{$tag}_B64###';\$e='###SLX_'+'END_{$tag}###';\$i=\$c.IndexOf(\$s)+\$s.Length;\$j=\$c.IndexOf(\$e,\$i);\$b=\$c.Substring(\$i,\$j-\$i).Trim();Invoke-Expression([System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(\$b)))";
+        return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"{$ps}\"";
+    };
+
     $batLines = [
         '@echo off',
         'chcp 65001 >nul',
+        'set "SLX_BAT_SELF=%~f0"',
         "title ServLynx Explorer - Instalar Drive {$letter}:",
         'echo ==============================================================',
         "echo   ServLynx Explorer - Instalador do Drive {$letter}: no Windows",
@@ -1136,15 +1147,22 @@ if ($route === 'drive_installer') {
         $batLines[] = 'if errorlevel 1 set "SLX_NEED_UAC=1"';
         $batLines[] = 'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v SendReceiveTimeoutInSec 2>nul | find /i "0x12c" >nul 2>&1';
         $batLines[] = 'if errorlevel 1 set "SLX_NEED_UAC=1"';
+        $batLines[] = 'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v InternetServerTimeoutInSec 2>nul | find /i "0x12c" >nul 2>&1';
+        $batLines[] = 'if errorlevel 1 set "SLX_NEED_UAC=1"';
+        $batLines[] = 'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v ServerNotFoundCacheLifeTimeInSec 2>nul | find /i "0x5" >nul 2>&1';
+        $batLines[] = 'if errorlevel 1 set "SLX_NEED_UAC=1"';
         $batLines[] = 'if /i "%SLX_SKIP_UAC%"=="1" set "SLX_NEED_UAC=0"';
         $batLines[] = 'if not "%SLX_NEED_UAC%"=="1" goto AFTER_UAC';
         $batLines[] = 'echo Configurando WebClient para 4 GB, pastas grandes e timeout de 5 min - confirme o UAC se solicitado...';
-        $batLines[] = "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {$uacWrapperB64}";
-        $batLines[] = 'timeout /t 2 /nobreak >nul';
+        $batLines[] = $slxBatMarkerCmd('UAC');
+        $batLines[] = 'timeout /t 4 /nobreak >nul';
         $batLines[] = ':AFTER_UAC';
         $batLines[] = 'cmdkey /delete:servlynx.lynxems.com.br >nul 2>&1';
         $batLines[] = "cmdkey /add:servlynx.lynxems.com.br /user:\"{$loginBat}\" /pass:\"{$davKey}\" >nul 2>&1";
         $batLines[] = "echo Conectando unidade {$letter}: via WebDAV Seguro HTTPS...";
+        $batLines[] = "net use {$letter}: \"{$davUrlBat}\" /user:\"{$loginBat}\" \"{$davKey}\" /persistent:yes";
+        $batLines[] = 'if not errorlevel 1 goto MOUNT_OK';
+        $batLines[] = 'timeout /t 3 /nobreak >nul';
         $batLines[] = "net use {$letter}: \"{$davUrlBat}\" /user:\"{$loginBat}\" \"{$davKey}\" /persistent:yes";
         $batLines[] = 'if not errorlevel 1 goto MOUNT_OK';
         $batLines[] = 'echo Tentando endereco UNC SSL alternativo...';
@@ -1158,12 +1176,18 @@ if ($route === 'drive_installer') {
     }
 
     $batLines[] = ':MOUNT_OK';
-    $batLines[] = "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {$psPostMountB64}";
+    $batLines[] = $slxBatMarkerCmd('PM');
     $batLines[] = 'echo.';
     $batLines[] = "echo [OK] Drive {$letter}: instalado com sucesso! Agora ele aparece em Este Computador e em Abrir / Salvar como.";
     $batLines[] = "if /i not \"%SLX_NO_OPEN_EXPLORER%\"==\"1\" start \"\" explorer.exe {$letter}:\\";
     $batLines[] = 'if /i not "%SLX_NO_PAUSE%"=="1" pause';
     $batLines[] = 'exit /b 0';
+    $batLines[] = '###SLX_UAC_B64###';
+    $batLines[] = $uacWrapperB64;
+    $batLines[] = '###SLX_END_UAC###';
+    $batLines[] = '###SLX_PM_B64###';
+    $batLines[] = $psPostMountB64;
+    $batLines[] = '###SLX_END_PM###';
 
     $bat = implode("\r\n", $batLines) . "\r\n";
     header('Content-Type: application/octet-stream');
@@ -2517,6 +2541,126 @@ if ($route === 'notify_config') {
 
         json_out(['ok' => true, 'config' => $cur]);
     }
+}
+
+if ($route === 'cad_prewarm') {
+    @set_time_limit(180);
+    $body = ($method === 'POST') ? get_json_body() : $_GET;
+    $path = assert_path_allowed($currentUser, $body['path'] ?? '/', 'read');
+    $limit = max(1, min(12, (int)($body['limit'] ?? 8)));
+    $cadExts = ['sldasm', 'slddrw', 'sldprt', 'easm', 'edrw', 'eprt', 'step', 'stp', 'iges', 'igs', 'dxf', 'dwg'];
+
+    $dirCacheFile = slx_dir_cache_file($path, false);
+    $items = null;
+    if (file_exists($dirCacheFile)) {
+        $cd = read_json_file($dirCacheFile, null);
+        if (is_array($cd) && isset($cd['items']) && ($cd['updated_at'] ?? 0) >= time() - 45) {
+            $items = $cd['items'];
+        }
+    }
+    if ($items === null) {
+        $lres = call_qnap_bridge('list_dir', ['path' => $path, 'show_hidden' => false], 20);
+        if (!empty($lres['ok'])) {
+            $items = $lres['items'] ?? [];
+            write_json_file($dirCacheFile, ['path' => $path, 'items' => $items, 'updated_at' => time()]);
+        } elseif (file_exists($dirCacheFile)) {
+            $cd = read_json_file($dirCacheFile, null);
+            if (is_array($cd) && isset($cd['items'])) $items = $cd['items'];
+        }
+    }
+    if (!is_array($items)) {
+        json_out(['ok' => false, 'error' => 'Nao foi possivel listar a pasta CAD no QNAP.'], 502);
+    }
+
+    $visible = filter_items_for_user($currentUser, $path, $items);
+    $cadItems = [];
+    foreach ($visible as $it) {
+        if (!empty($it['is_dir'])) continue;
+        $name = (string)($it['name'] ?? '');
+        if ($name === '' || strpos($name, '~$') === 0) continue;
+        $ext = strtolower((string)($it['ext'] ?? pathinfo($name, PATHINFO_EXTENSION)));
+        if (!in_array($ext, $cadExts, true)) continue;
+        $size = (int)($it['size'] ?? 0);
+        if ($size <= 0 || $size > 64 * 1024 * 1024) continue;
+        $itemPath = ($path === '/' ? '' : $path) . '/' . $name;
+        if (!is_path_allowed($currentUser, $itemPath, 'read')) continue;
+        $cadItems[] = [
+            'name' => $name,
+            'path' => $itemPath,
+            'ext' => $ext,
+            'size' => $size,
+            'mtime' => (int)($it['mtime'] ?? 0)
+        ];
+    }
+
+    $prioMap = ['sldasm' => 0, 'slddrw' => 1, 'sldprt' => 2];
+    usort($cadItems, function ($a, $b) use ($prioMap) {
+        $pa = $prioMap[$a['ext']] ?? 5;
+        $pb = $prioMap[$b['ext']] ?? 5;
+        if ($pa !== $pb) return $pa - $pb;
+        return $a['size'] <=> $b['size'];
+    });
+
+    $cachedCount = 0;
+    $uncached = [];
+    foreach ($cadItems as $ci) {
+        list($cBin, $cMeta) = inline_cache_paths($ci['path']);
+        $fresh = slx_is_inline_cache_fresh($cBin, $cMeta, 21600, $ci['size'], $ci['mtime'] > 0 ? $ci['mtime'] : null);
+        if (is_array($fresh)) {
+            $cachedCount++;
+        } else {
+            $uncached[] = $ci;
+        }
+    }
+
+    $batchReqs = [];
+    $batchMeta = [];
+    $batchBytes = 0;
+    foreach ($uncached as $ci) {
+        if (count($batchReqs) >= $limit) break;
+        if (count($batchReqs) > 0 && ($batchBytes + $ci['size']) > 40 * 1024 * 1024) break;
+        $dlId = 'dl_' . bin2hex(random_bytes(8));
+        $idx = count($batchReqs);
+        $batchReqs[$idx] = ['action' => 'download_push', 'payload' => ['dl_id' => $dlId, 'path' => $ci['path']]];
+        $batchMeta[$idx] = array_merge($ci, ['dl_id' => $dlId]);
+        $batchBytes += $ci['size'];
+    }
+
+    $fetchedNow = 0;
+    $failedNow = 0;
+    if (count($batchReqs) > 0) {
+        $batchRes = call_qnap_bridge_batch($batchReqs, 45);
+        foreach ($batchMeta as $idx => $ci) {
+            $res = $batchRes[$idx] ?? null;
+            $tmpBin = DOWNLOAD_DIR . '/' . $ci['dl_id'] . '.bin';
+            if (!empty($res['ok']) && file_exists($tmpBin)) {
+                $srcMtime = (int)($res['mtime'] ?? ($ci['mtime'] > 0 ? $ci['mtime'] : time()));
+                if (seed_inline_cache($ci['path'], $tmpBin, true, $res['filename'] ?? $ci['name'], $res['mime'] ?? '', $srcMtime)) {
+                    $fetchedNow++;
+                } else {
+                    if (file_exists($tmpBin)) @unlink($tmpBin);
+                    $failedNow++;
+                }
+            } else {
+                if (file_exists($tmpBin)) @unlink($tmpBin);
+                $failedNow++;
+            }
+        }
+    }
+
+    $totalCad = count($cadItems);
+    $cachedTotal = min($totalCad, $cachedCount + $fetchedNow);
+    $remaining = max(0, $totalCad - $cachedTotal);
+    json_out([
+        'ok' => true,
+        'path' => $path,
+        'total_cad' => $totalCad,
+        'cached' => $cachedTotal,
+        'remaining' => $remaining,
+        'fetched_now' => $fetchedNow,
+        'failed_now' => $failedNow,
+        'done' => ($remaining === 0)
+    ]);
 }
 
 json_out(['ok' => false, 'error' => 'Rota nao encontrada: ' . $route], 404);

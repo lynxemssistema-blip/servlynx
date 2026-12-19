@@ -118,31 +118,47 @@ function dav_is_windows_probe($relPath) {
     return in_array($base, ['desktop.ini', 'autorun.inf', 'thumbs.db', 'folder.jpg', 'folder.gif', '.ds_store'], true);
 }
 
-function dav_list_dir_raw($dirPath, $maxAge = 15) {
+function dav_list_dir_raw($dirPath, $maxAge = 45) {
     $norm = normalize_rel_path($dirPath);
-    $cacheFile = DATA_DIR . '/dir_cache_' . md5($norm) . '.json';
-    if ($maxAge > 0 && file_exists($cacheFile) && (time() - @filemtime($cacheFile)) <= $maxAge) {
+    $cacheFile = slx_dir_cache_file($norm, false);
+    $now = time();
+    if ($maxAge > 0 && file_exists($cacheFile)) {
         $cached = read_json_file($cacheFile, null);
-        if (is_array($cached) && isset($cached['items']) && ($cached['updated_at'] ?? 0) >= time() - $maxAge) {
+        if (is_array($cached) && isset($cached['items']) && ($cached['updated_at'] ?? 0) >= $now - $maxAge) {
             return ['ok' => true, 'items' => $cached['items']];
         }
     }
-    $res = call_qnap_bridge('list_dir', ['path' => $norm, 'show_hidden' => false], 18);
-    if (!empty($res['ok'])) {
-        write_json_file($cacheFile, [
-            'path' => $norm,
-            'items' => $res['items'] ?? [],
-            'updated_at' => time()
-        ]);
-    }
-    return $res;
+    return slx_dir_cache_with_lock($norm, false, function ($lockedCacheFile) use ($norm, $maxAge) {
+        $now = time();
+        $cached = file_exists($lockedCacheFile) ? read_json_file($lockedCacheFile, null) : null;
+        if ($maxAge > 0 && is_array($cached) && isset($cached['items']) && ($cached['updated_at'] ?? 0) >= $now - $maxAge) {
+            return ['ok' => true, 'items' => $cached['items']];
+        }
+        $res = call_qnap_bridge('list_dir', ['path' => $norm, 'show_hidden' => false], 20);
+        if (!empty($res['ok'])) {
+            write_json_file($lockedCacheFile, [
+                'path' => $norm,
+                'items' => $res['items'] ?? [],
+                'updated_at' => time()
+            ]);
+            return ['ok' => true, 'items' => $res['items'] ?? []];
+        }
+        if (is_array($cached) && isset($cached['items'])) {
+            return ['ok' => true, 'items' => $cached['items'], 'stale' => true];
+        }
+        return [
+            'ok' => false,
+            'bridge_timeout' => !empty($res['bridge_timeout']),
+            'error' => $res['error'] ?? 'Directory list error'
+        ];
+    });
 }
 
 function dav_xml_escape($s) {
     return htmlspecialchars((string)$s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
 }
 
-function dav_response_entry($relPath, $isDir, $size, $mtime, $name) {
+function dav_response_entry($relPath, $isDir, $size, $mtime, $name, $preloadedLock = false) {
     $href = dav_xml_escape(dav_href($relPath, $isDir));
     $ts = $mtime ? (int)$mtime : time();
     $httpDate = gmdate('D, d M Y H:i:s', $ts) . ' GMT';
@@ -180,7 +196,7 @@ function dav_response_entry($relPath, $isDir, $size, $mtime, $name) {
 
     $lockDiscXml = '';
     if (!$isDir) {
-        $actLock = dav_locks_get($relPath);
+        $actLock = ($preloadedLock !== false) ? $preloadedLock : dav_locks_get($relPath);
         if (is_array($actLock) && !empty($actLock['token'])) {
             $ownerEsc = dav_xml_escape($actLock['owner'] ?? 'ServLynx');
             $tokEsc = dav_xml_escape($actLock['token']);
@@ -238,8 +254,9 @@ function dav_find_entry($user, $relPath) {
     }
     $parent = normalize_rel_path(dirname($norm));
     $targetName = basename($norm);
+    $sawBridgeError = false;
     if (is_path_allowed($user, $parent, 'list')) {
-        $res = dav_list_dir_raw($parent, 15);
+        $res = dav_list_dir_raw($parent, 45);
         if (!empty($res['ok'])) {
             $items = filter_items_for_user($user, $parent, $res['items'] ?? []);
             $matched = dav_match_item_in_list($items, $targetName);
@@ -255,20 +272,25 @@ function dav_find_entry($user, $relPath) {
                     'name' => $realName
                 ];
             }
+            // Exact parent already listed cleanly and item is absent (case-insensitive check done)
+            return ['exists' => false];
+        }
+        if (!empty($res['bridge_timeout'])) {
+            $sawBridgeError = true;
         }
     }
 
-    // Resolucao case-insensitive por segmento para referencias do Windows/SolidWorks
+    // Resolucao case-insensitive por segmento quando a pasta pai usou maiusculas/minusculas diferentes
     $segs = explode('/', ltrim($norm, '/'));
     $curDir = '/';
     $lastMatched = null;
     foreach ($segs as $idx => $seg) {
         if (!is_path_allowed($user, $curDir, 'list')) {
-            return ['exists' => false];
+            return ['exists' => false, 'bridge_error' => $sawBridgeError];
         }
-        $res = dav_list_dir_raw($curDir, 15);
+        $res = dav_list_dir_raw($curDir, 45);
         if (empty($res['ok'])) {
-            return ['exists' => false];
+            return ['exists' => false, 'bridge_error' => ($sawBridgeError || !empty($res['bridge_timeout']))];
         }
         $items = filter_items_for_user($user, $curDir, $res['items'] ?? []);
         $matched = dav_match_item_in_list($items, $seg);
@@ -284,7 +306,7 @@ function dav_find_entry($user, $relPath) {
         $lastMatched = $matched;
     }
     if (!$lastMatched) {
-        return ['exists' => false];
+        return ['exists' => false, 'bridge_error' => $sawBridgeError];
     }
     return [
         'exists' => true,
@@ -294,6 +316,17 @@ function dav_find_entry($user, $relPath) {
         'mtime' => (int)($lastMatched['mtime'] ?? time()),
         'name' => (string)$lastMatched['name']
     ];
+}
+
+function dav_exit_missing_or_unavailable($entry = null) {
+    if (is_array($entry) && !empty($entry['bridge_error'])) {
+        http_response_code(503);
+        header('Retry-After: 2');
+        header('Content-Type: text/plain; charset=utf-8');
+        exit('Servidor QNAP temporariamente ocupado, tente novamente.');
+    }
+    http_response_code(404);
+    exit('Not found');
 }
 
 function dav_resolve_target_path($user, $relPath) {
@@ -343,26 +376,34 @@ if ($method === 'PROPFIND') {
     $depth = $_SERVER['HTTP_DEPTH'] ?? '1';
     $entry = dav_find_entry($currentUser, $davPath);
     if (!$entry['exists']) {
-        http_response_code(404);
-        exit('Not found');
+        dav_exit_missing_or_unavailable($entry);
     }
     $davPath = $entry['canonical_path'] ?? $davPath;
 
-    $entriesXml = dav_response_entry($davPath, $entry['is_dir'], $entry['size'], $entry['mtime'], $entry['name']);
+    $allLocks = dav_locks_get_all();
+    $selfLock = !empty($entry['is_dir']) ? null : ($allLocks[slx_dav_lock_key($davPath)] ?? null);
+    $entriesXml = dav_response_entry($davPath, $entry['is_dir'], $entry['size'], $entry['mtime'], $entry['name'], $selfLock);
 
     if ($entry['is_dir'] && strtolower((string)$depth) !== '0') {
-        $listRes = dav_list_dir_raw($davPath, 15);
-        if (!empty($listRes['ok'])) {
+        $listRes = dav_list_dir_raw($davPath, 45);
+        if (empty($listRes['ok'])) {
+            if (!empty($listRes['bridge_timeout'])) {
+                dav_exit_missing_or_unavailable(['bridge_error' => true]);
+            }
+        } else {
             $children = filter_items_for_user($currentUser, $davPath, $listRes['items'] ?? []);
             foreach ($children as $ch) {
                 $childPath = rtrim($davPath, '/') . '/' . ($ch['name'] ?? '');
                 if ($davPath === '/') $childPath = '/' . ($ch['name'] ?? '');
+                $chIsDir = !empty($ch['is_dir']);
+                $chLock = $chIsDir ? null : ($allLocks[slx_dav_lock_key($childPath)] ?? null);
                 $entriesXml .= dav_response_entry(
                     $childPath,
-                    !empty($ch['is_dir']),
+                    $chIsDir,
                     (int)($ch['size'] ?? 0),
                     (int)($ch['mtime'] ?? time()),
-                    $ch['name'] ?? ''
+                    $ch['name'] ?? '',
+                    $chLock
                 );
             }
         }
@@ -410,8 +451,7 @@ if ($method === 'GET' || $method === 'HEAD') {
     }
     $entry = dav_find_entry($currentUser, $davPath);
     if (!$entry['exists']) {
-        http_response_code(404);
-        exit('Not found');
+        dav_exit_missing_or_unavailable($entry);
     }
     $davPath = $entry['canonical_path'] ?? $davPath;
     if ($entry['is_dir']) {
@@ -424,12 +464,19 @@ if ($method === 'GET' || $method === 'HEAD') {
         http_response_code(403);
         exit('Acesso negado.');
     }
-    $fetched = fetch_qnap_file($davPath, true, false);
+    $expectedSize = (int)($entry['size'] ?? 0);
+    $expectedMtime = (int)($entry['mtime'] ?? 0);
+    $fetched = fetch_qnap_file($davPath, true, false, $expectedSize, $expectedMtime > 0 ? $expectedMtime : null);
     if (empty($fetched['ok'])) {
+        if (!empty($fetched['bridge_timeout'])) {
+            dav_exit_missing_or_unavailable(['bridge_error' => true]);
+        }
         http_response_code(404);
         exit('File error');
     }
-    serve_file_with_range($fetched['file'], $fetched['mime'], $fetched['filename'], true, !empty($fetched['cleanup']), 'private, no-cache, must-revalidate');
+    $verMtime = $expectedMtime > 0 ? $expectedMtime : (int)($fetched['src_mtime'] ?? time());
+    $verEtag = '"' . md5($davPath . ':' . $verMtime . ':' . $expectedSize) . '"';
+    serve_file_with_range($fetched['file'], $fetched['mime'], $fetched['filename'], true, !empty($fetched['cleanup']), 'private, no-cache, must-revalidate', $verMtime, $verEtag);
 }
 
 if ($method === 'PUT') {
@@ -462,7 +509,15 @@ if ($method === 'PUT') {
     fclose($in);
     fclose($out);
 
-    $writtenSize = @filesize($destTmp);
+    $writtenSize = (int)(@filesize($destTmp) ?: 0);
+    $seedTmp = null;
+    if ($writtenSize > 0 && $writtenSize <= 8 * 1024 * 1024) {
+        $seedTmp = $destTmp . '.seed';
+        if (!@copy($destTmp, $seedTmp)) {
+            $seedTmp = null;
+        }
+    }
+
     if ($writtenSize === 0) {
         @unlink($destTmp);
         $res = call_qnap_bridge('touch', [
@@ -480,11 +535,20 @@ if ($method === 'PUT') {
 
     if (empty($res['ok'])) {
         if (file_exists($destTmp)) @unlink($destTmp);
-        http_response_code(500);
+        if ($seedTmp && file_exists($seedTmp)) @unlink($seedTmp);
+        http_response_code(!empty($res['bridge_timeout']) ? 503 : 500);
+        if (!empty($res['bridge_timeout'])) header('Retry-After: 2');
         exit($res['error'] ?? 'Upload error');
     }
-    invalidate_inline_cache($davPath);
-    invalidate_dir_cache($parent);
+    $nowTs = time();
+    if ($writtenSize === 0) {
+        seed_inline_cache($davPath, '', false, $filename, '', $nowTs);
+    } elseif ($seedTmp && file_exists($seedTmp)) {
+        seed_inline_cache($davPath, $seedTmp, true, $filename, '', $nowTs);
+    } else {
+        invalidate_inline_cache($davPath);
+    }
+    upsert_dir_cache_entry($parent, $filename, false, $writtenSize, $nowTs);
     http_response_code($existedBefore ? 204 : 201);
     exit;
 }
@@ -511,11 +575,11 @@ if ($method === 'MKCOL') {
         'register_share' => ($parent === '/')
     ], 25);
     if (!empty($res['ok'])) {
-        invalidate_dir_cache($parent);
+        upsert_dir_cache_entry($parent, $name, true, 0, time());
         invalidate_dir_cache($davPath);
         http_response_code(201);
     } else {
-        http_response_code(405);
+        http_response_code(!empty($res['bridge_timeout']) ? 503 : 405);
     }
     exit;
 }
@@ -530,11 +594,11 @@ if ($method === 'DELETE') {
     if (!empty($res['ok'])) {
         dav_locks_release($davPath, $currentUser);
         invalidate_inline_cache($davPath);
-        invalidate_dir_cache(dirname($davPath));
+        remove_dir_cache_entry(dirname($davPath), basename($davPath));
         invalidate_dir_cache($davPath);
         http_response_code(204);
     } else {
-        http_response_code(404);
+        http_response_code(!empty($res['bridge_timeout']) ? 503 : 404);
     }
     exit;
 }
@@ -591,16 +655,28 @@ if ($method === 'MOVE' || $method === 'COPY') {
     }
 
     if ($method === 'MOVE' && $srcParent === $dstParent) {
+        $srcEntry = dav_find_entry($currentUser, $davPath);
         $res = call_qnap_bridge('rename', ['path' => $davPath, 'new_name' => $dstName], 25);
         if (!empty($res['ok'])) {
             invalidate_inline_cache($davPath);
             invalidate_inline_cache($destPath);
-            invalidate_dir_cache($srcParent);
+            remove_dir_cache_entry($srcParent, basename($davPath));
+            if (!empty($srcEntry['exists'])) {
+                upsert_dir_cache_entry(
+                    $dstParent,
+                    $dstName,
+                    !empty($srcEntry['is_dir']),
+                    (int)($srcEntry['size'] ?? 0),
+                    (int)($srcEntry['mtime'] ?? time())
+                );
+            } else {
+                invalidate_dir_cache($dstParent);
+            }
             invalidate_dir_cache($davPath);
             invalidate_dir_cache($destPath);
             http_response_code($destExists ? 204 : 201);
         } else {
-            http_response_code(400);
+            http_response_code(!empty($res['bridge_timeout']) ? 503 : 400);
         }
         exit;
     }

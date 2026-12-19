@@ -256,6 +256,10 @@
     return ['txt', 'log', 'md', 'json', 'xml', 'yml', 'yaml', 'ini', 'conf', 'js', 'ts', 'py', 'php', 'html', 'htm', 'css', 'sql', 'sh', 'bat', 'cmd', 'ps1', 'vbs', 'csv', 'env', 'htaccess'].includes((ext || '').toLowerCase());
   }
 
+  function isCadExt(ext) {
+    return ['sldprt', 'sldasm', 'slddrw', 'eprt', 'easm', 'edrw', 'step', 'stp', 'iges', 'igs', 'dxf', 'dwg'].includes((ext || '').toLowerCase());
+  }
+
   function isDesktopEditableExt(ext) {
     return ['doc', 'docx', 'odt', 'rtf', 'xls', 'xlsx', 'ods', 'ppt', 'pptx', 'odp', 'dwg', 'dxf', 'sldprt', 'sldasm', 'slddrw', 'eprt', 'easm', 'edrw', 'step', 'stp', 'stl', 'psd', 'ai', 'cdr'].includes((ext || '').toLowerCase());
   }
@@ -1095,6 +1099,10 @@
     if ($('btnMapDriveCmd')) {
       $('btnMapDriveCmd').disabled = false;
     }
+    if ($('btnPrewarmCad')) {
+      const hasCad = (state.items || []).some((i) => !i.is_dir && isCadExt(i.ext));
+      $('btnPrewarmCad').disabled = cp === '/' || !hasCad;
+    }
     if ($('btnNewMenu')) $('btnNewMenu').disabled = !canWriteHere && !canAdminShareDirs();
     $('btnUpload').disabled = !canWriteHere;
     if ($('mbNavUpload')) $('mbNavUpload').disabled = !canWriteHere;
@@ -1332,6 +1340,24 @@
     }
     if (isDesktopEditableExt(ext)) {
       const meta = getFileMeta(item);
+      if (isCadExt(ext)) {
+        const parentFolder = ('/' + item.path.split('/').filter(Boolean).slice(0, -1).join('/')) || '/';
+        showModal(`📐 ${item.name}`, `
+          <p style="margin-top:0"><strong>${escapeHtml(meta.type)}</strong> • ${formatBytes(item.size)}</p>
+          <p style="color:var(--text-muted);font-size:13px;margin-bottom:8px">
+            Arquivos SolidWorks são <strong>multi-referenciais</strong>. Abra sempre pelo <strong>Drive mapeado na letra fixa do computador (ex: Y:)</strong> na pasta principal, para que montagens e desenhos encontrem todas as peças pelo mesmo endereço.
+          </p>
+          <div class="drive-steps-box" style="margin:0;font-size:12px">
+            💡 <strong>Dica para conjuntos pesados:</strong> clique em <strong>Pré-carregar Conjunto CAD</strong> antes de abrir pelo <code>Y:</code> no SolidWorks para colocar peças/montagens da pasta no cache rápido sem travamentos.
+          </div>
+        `, [
+          ...(parentFolder !== '/' ? [{ text: '⚡ Pré-carregar Conjunto CAD', cls: 'btn-primary', onClick: () => { closeModal(); openCadPrewarmModal(parentFolder, item); } }] : []),
+          { text: '✏️ Abrir Direto no PC (Drive)', cls: 'btn-secondary', onClick: () => { closeModal(); openItemInLocalDrive(item); } },
+          { text: '⬇️ Baixar Cópia', cls: 'btn-secondary', onClick: () => { closeModal(); downloadItem(item); } },
+          { text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }
+        ]);
+        return;
+      }
       showModal(`✏️ ${item.name}`, `
         <p style="margin-top:0"><strong>${escapeHtml(meta.type)}</strong> • ${formatBytes(item.size)}</p>
         <p style="color:var(--text-muted);font-size:13px;margin-bottom:0">
@@ -4380,6 +4406,77 @@
     a.remove();
   }
 
+  function getRecommendedDriveRoot(relPath) {
+    const segs = String(relPath || '/').split('/').filter(Boolean);
+    return segs.length ? `/${segs[0]}` : '/';
+  }
+
+  async function openCadPrewarmModal(dirPath, targetItem = null) {
+    const targetDir = String(dirPath || currentPath() || '/');
+    let cancelled = false;
+    showModal('⚡ Pré-carregar Conjunto CAD / SolidWorks', `
+      <p style="margin-top:0">Pasta: <code>${escapeHtml(targetDir)}</code></p>
+      <p id="cadPrewarmStatus" style="font-size:13px;margin:8px 0">Analisando referências SolidWorks/CAD na pasta...</p>
+      <div style="width:100%;height:10px;background:var(--border);border-radius:999px;overflow:hidden;margin:10px 0">
+        <div id="cadPrewarmBar" style="width:0%;height:100%;background:var(--accent,#0067c0);transition:width .25s ease"></div>
+      </div>
+      <p style="font-size:12px;color:var(--text-muted);margin:0">
+        Isso traz as peças e submontagens para o cache rápido do servidor, evitando lentidão ou erro de referência ao abrir o conjunto pelo Drive no Windows.
+      </p>
+    `, [
+      ...(targetItem ? [{ text: '✏️ Abrir no PC Agora', cls: 'btn-primary hidden', onClick: () => { cancelled = true; closeModal(); openItemInLocalDrive(targetItem); } }] : []),
+      { text: 'Cancelar', cls: 'btn-secondary', onClick: () => { cancelled = true; closeModal(); } }
+    ]);
+
+    const footerBtns = document.querySelectorAll('#modalFooter button');
+    const openNowBtn = targetItem && footerBtns.length >= 2 ? footerBtns[0] : null;
+    const cancelBtn = footerBtns[footerBtns.length - 1];
+
+    try {
+      while (!cancelled) {
+        const res = await apiFetch('cad_prewarm', { json: { path: targetDir, limit: 8 } });
+        if (cancelled) return;
+        const total = Number(res.total_cad || 0);
+        const cached = Number(res.cached || 0);
+        const rem = Number(res.remaining || 0);
+        const pct = total > 0 ? Math.min(100, Math.round((cached / total) * 100)) : 100;
+        const barEl = $('cadPrewarmBar');
+        const stEl = $('cadPrewarmStatus');
+        if (barEl) barEl.style.width = `${pct}%`;
+        if (total === 0) {
+          if (stEl) stEl.textContent = 'Nenhum arquivo CAD/SolidWorks encontrado nesta pasta.';
+          if (cancelBtn) cancelBtn.textContent = 'Fechar';
+          return;
+        }
+        if (stEl) {
+          stEl.textContent = res.done
+            ? `✅ Tudo pronto: ${cached} de ${total} arquivo(s) CAD em cache rápido (${pct}%). Agora abra pelo Drive no SolidWorks!`
+            : `Pré-carregando referências CAD: ${cached} de ${total} prontos (${rem} restante(s))...`;
+        }
+        if (res.done) {
+          if (openNowBtn) openNowBtn.classList.remove('hidden');
+          if (cancelBtn) {
+            cancelBtn.textContent = 'Fechar';
+            if (!openNowBtn) cancelBtn.className = 'btn-primary';
+          }
+          return;
+        }
+        if (Number(res.fetched_now || 0) === 0 && Number(res.failed_now || 0) > 0) {
+          if (stEl) stEl.textContent = `⚠️ Parcial: ${cached}/${total} em cache. Algumas peças demoraram no QNAP; tente novamente em instantes.`;
+          if (openNowBtn) openNowBtn.classList.remove('hidden');
+          if (cancelBtn) cancelBtn.textContent = 'Fechar';
+          return;
+        }
+      }
+    } catch (err) {
+      if (!cancelled) {
+        const stEl = $('cadPrewarmStatus');
+        if (stEl) stEl.textContent = `Erro ao pré-carregar CAD: ${err.message}`;
+        if (cancelBtn) cancelBtn.textContent = 'Fechar';
+      }
+    }
+  }
+
   function openItemInLocalDrive(item) {
     if (!item || !item.path) return;
     const match = findMappedDriveForPath(item.path);
@@ -4391,11 +4488,12 @@
     const parentFolder = item.is_dir
       ? item.path
       : (('/' + item.path.split('/').filter(Boolean).slice(0, -1).join('/')) || '/');
+    const recommendedRoot = getRecommendedDriveRoot(parentFolder);
     const savedLtr = (localStorage.getItem('servlynx_drive_letter') || '').toUpperCase();
     showModal('💻 Abrir Direto no PC pelo Drive (Sem Baixar)', `
-      <p style="margin-top:0">Você pode abrir <strong>${escapeHtml(item.name)}</strong> diretamente no programa padrão do seu Windows (Word, Excel, AutoCAD, PDF, etc.) pela letra de rede mapeada, sem baixar cópias.</p>
+      <p style="margin-top:0">Você pode abrir <strong>${escapeHtml(item.name)}</strong> diretamente no programa padrão do seu Windows (Word, Excel, SolidWorks, AutoCAD, PDF, etc.) pela letra de rede mapeada, sem baixar cópias.</p>
       <div class="drive-steps-box" style="margin-top:8px">
-        Se você já instalou o Drive do ServLynx nesta máquina, clique em <strong>Abrir no PC Agora</strong>. Caso ainda não tenha mapeado a pasta <code>${escapeHtml(parentFolder)}</code>, clique em <strong>Instalar Drive Desta Pasta</strong>.
+        Se você já instalou o Drive do ServLynx nesta máquina, clique em <strong>Abrir no PC Agora</strong>. Caso ainda não tenha mapeado, recomendamos mapear a pasta principal <code>${escapeHtml(recommendedRoot)}</code> (para manter todos os links e referências SolidWorks no mesmo endereço).
       </div>
     `, [
       {
@@ -4408,11 +4506,11 @@
         }
       },
       {
-        text: '💿 Instalar Drive Desta Pasta',
+        text: `💿 Instalar Drive (${recommendedRoot})`,
         cls: 'btn-secondary',
         onClick: () => {
           closeModal();
-          openDriveModal(parentFolder);
+          openDriveModal(recommendedRoot, parentFolder);
         }
       },
       { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal }
@@ -4425,12 +4523,15 @@
     return `ServLynx - ${clean[clean.length - 1]}`;
   }
 
-  function openDriveModal(explicitPath = null) {
+  function openDriveModal(explicitPath = null, secondarySubdir = null) {
     const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
     const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
     const userEmail = state.user?.email || state.user?.username || '';
     const cp = currentPath() || '/';
-    const startPath = (typeof explicitPath === 'string' && explicitPath.trim()) ? explicitPath.trim() : cp;
+    const rawTarget = (typeof explicitPath === 'string' && explicitPath.trim()) ? explicitPath.trim() : cp;
+    const recommendedRoot = getRecommendedDriveRoot(rawTarget);
+    const isDeepSubdir = rawTarget !== '/' && rawTarget.split('/').filter(Boolean).length > 1;
+    const startPath = isDeepSubdir ? recommendedRoot : rawTarget;
 
     const pathCandidates = [];
     const seenPaths = new Set();
@@ -4439,9 +4540,15 @@
       seenPaths.add(p);
       pathCandidates.push({ path: p, label: lbl });
     };
-    if (startPath !== '/') pushPathOpt(startPath, `📁 Pasta selecionada: ${startPath}`);
-    if (cp !== '/' && cp !== startPath) pushPathOpt(cp, `📂 Pasta atual: ${cp}`);
+    if (recommendedRoot !== '/') {
+      pushPathOpt(recommendedRoot, `🗂️ ${recommendedRoot} (Pasta Principal — Recomendado p/ SolidWorks & Referências)`);
+    }
     pushPathOpt('/', '🗄️ Todas as pastas liberadas (Raiz ServLynx)');
+    if (isDeepSubdir) pushPathOpt(rawTarget, `📁 Subpasta atual: ${rawTarget}`);
+    if (secondarySubdir && secondarySubdir !== '/' && secondarySubdir !== rawTarget) {
+      pushPathOpt(secondarySubdir, `📁 Subpasta do arquivo: ${secondarySubdir}`);
+    }
+    if (cp !== '/' && cp !== startPath && cp !== rawTarget) pushPathOpt(cp, `📂 Pasta atual: ${cp}`);
     (state.sharesCache || []).forEach((s) => {
       if (s?.name) pushPathOpt(`/${s.name}`, `🗂️ /${s.name}`);
     });
@@ -4456,12 +4563,12 @@
         <h4>1. Instalar Pasta como Drive Local no Windows (Abrir e Salvar em Qualquer Programa)</h4>
         <div class="drive-feature-chips">
           <span class="drive-feature-chip">✓ WebClient + 4 GB + Pastas Grandes</span>
-          <span class="drive-feature-chip">✓ Word / Excel / AutoCAD / PDF</span>
+          <span class="drive-feature-chip">✓ SolidWorks / AutoCAD / Office / PDF</span>
           <span class="drive-feature-chip">✓ Reconexão ao ligar o PC</span>
           <span class="drive-feature-chip">✓ Chave exclusiva sem expor senha</span>
           <span class="drive-feature-chip">✓ Abrir direto do navegador no PC (sem baixar)</span>
         </div>
-        <p>Escolha a pasta do QNAP e uma letra livre no Windows (ex: <strong>S:</strong>, <strong>X:</strong>, <strong>Y:</strong>, <strong>Z:</strong>). O instalador configura automaticamente o Windows e conecta a unidade.</p>
+        <p>Escolha a pasta principal do QNAP e uma letra fixa igual em todos os PCs (ex: <strong>Y:</strong>). <strong>Dica SolidWorks / CAD:</strong> para arquivos multi-referenciais (<code>.SLDASM</code> / <code>.SLDDRW</code>), mapeie sempre a <strong>Pasta Principal</strong> (ex: <code>/Servidor Eco</code>) ou a <strong>Raiz (/)</strong> na mesma letra em todos os computadores, evitando perder endereços de peças entre subpastas.</p>
 
         <div class="form-group" style="margin-bottom:8px">
           <label for="drvPathSel">Pasta ou Subdiretório de Destino</label>
@@ -4925,6 +5032,12 @@
       $('btnMapDriveCmd').onclick = () => {
         const sel = getSelectedItems();
         openDriveModal((sel.length === 1 && sel[0].is_dir) ? sel[0].path : currentPath());
+      };
+    }
+    if ($('btnPrewarmCad')) {
+      $('btnPrewarmCad').onclick = () => {
+        const cp = currentPath();
+        if (cp && cp !== '/') openCadPrewarmModal(cp);
       };
     }
     $('btnUpload').onclick = () => openUploadModal();
