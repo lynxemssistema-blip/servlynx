@@ -372,6 +372,168 @@ if (!is_path_allowed($currentUser, $davPath, 'list')) {
     exit('Acesso negado.');
 }
 
+if (!empty($_GET['slx_bundle']) && in_array($method, ['GET', 'POST'], true)) {
+    @set_time_limit(180);
+    if ($davPath === '/' || !is_path_allowed($currentUser, $davPath, 'read')) {
+        http_response_code(403);
+        exit('Acesso negado.');
+    }
+    $entry = dav_find_entry($currentUser, $davPath);
+    if (!$entry['exists']) {
+        dav_exit_missing_or_unavailable($entry);
+    }
+    $davPath = $entry['canonical_path'] ?? $davPath;
+    if (empty($entry['is_dir'])) {
+        http_response_code(400);
+        exit('Bundle requer uma pasta.');
+    }
+    $listRes = dav_list_dir_raw($davPath, 45);
+    if (empty($listRes['ok'])) {
+        dav_exit_missing_or_unavailable(['bridge_error' => !empty($listRes['bridge_timeout'])]);
+    }
+    $visible = filter_items_for_user($currentUser, $davPath, $listRes['items'] ?? []);
+
+    $wantedMap = null;
+    if ($method === 'POST') {
+        $rawBody = file_get_contents('php://input');
+        $decoded = json_decode((string)$rawBody, true);
+        if (is_array($decoded) && isset($decoded['names']) && is_array($decoded['names'])) {
+            $wantedMap = [];
+            foreach ($decoded['names'] as $wn) {
+                $wnLow = strtolower(trim((string)$wn));
+                if ($wnLow !== '') $wantedMap[$wnLow] = true;
+            }
+        }
+    }
+
+    $cadExts = ['sldasm', 'slddrw', 'sldprt', 'easm', 'edrw', 'eprt', 'step', 'stp', 'iges', 'igs', 'dxf', 'dwg'];
+    $candidates = [];
+    foreach ($visible as $it) {
+        if (!empty($it['is_dir'])) continue;
+        $name = (string)($it['name'] ?? '');
+        if ($name === '' || strpos($name, '~$') === 0 || dav_is_windows_probe($name)) continue;
+        if ($wantedMap !== null) {
+            if (!isset($wantedMap[strtolower($name)])) continue;
+        } else {
+            $ext = strtolower((string)($it['ext'] ?? pathinfo($name, PATHINFO_EXTENSION)));
+            if (!in_array($ext, $cadExts, true)) continue;
+        }
+        $sz = (int)($it['size'] ?? 0);
+        if ($sz < 0 || $sz > 64 * 1024 * 1024) continue;
+        $itemPath = ($davPath === '/' ? '' : $davPath) . '/' . $name;
+        if (!is_path_allowed($currentUser, $itemPath, 'read')) continue;
+        $candidates[] = [
+            'name' => $name,
+            'path' => $itemPath,
+            'size' => $sz,
+            'mtime' => (int)($it['mtime'] ?? time())
+        ];
+    }
+
+    $maxBytes = max(1024 * 1024, min(42 * 1024 * 1024, (int)($_GET['max_bytes'] ?? 36 * 1024 * 1024)));
+    $maxFiles = max(1, min(35, (int)($_GET['max_files'] ?? 30)));
+
+    $ready = [];
+    $needFetch = [];
+    $packedBytes = 0;
+    $needFetchBytes = 0;
+    foreach ($candidates as $c) {
+        list($cBin, $cMeta) = inline_cache_paths($c['path']);
+        $fresh = slx_is_inline_cache_fresh($cBin, $cMeta, 21600, $c['size'], $c['mtime'] > 0 ? $c['mtime'] : null);
+        if (is_array($fresh)) {
+            if (count($ready) < $maxFiles && (count($ready) === 0 || $packedBytes + $c['size'] <= $maxBytes)) {
+                $ready[] = array_merge($c, ['bin' => $cBin]);
+                $packedBytes += $c['size'];
+            }
+        } else {
+            if (count($needFetch) < 8 && (count($needFetch) === 0 || $needFetchBytes + $c['size'] <= 24 * 1024 * 1024)) {
+                $needFetch[] = $c;
+                $needFetchBytes += $c['size'];
+            }
+        }
+    }
+
+    if (count($needFetch) > 0 && count($ready) < $maxFiles) {
+        $reqs = [];
+        $metaReqs = [];
+        foreach ($needFetch as $nf) {
+            $dlId = 'dl_' . bin2hex(random_bytes(8));
+            $idx = count($reqs);
+            $reqs[$idx] = ['action' => 'download_push', 'payload' => ['dl_id' => $dlId, 'path' => $nf['path']]];
+            $metaReqs[$idx] = array_merge($nf, ['dl_id' => $dlId]);
+        }
+        $bres = call_qnap_bridge_batch($reqs, 40);
+        foreach ($metaReqs as $idx => $nf) {
+            $r = $bres[$idx] ?? null;
+            $tmpBin = DOWNLOAD_DIR . '/' . $nf['dl_id'] . '.bin';
+            if (!empty($r['ok']) && file_exists($tmpBin)) {
+                $srcMt = (int)($r['mtime'] ?? ($nf['mtime'] > 0 ? $nf['mtime'] : time()));
+                if (seed_inline_cache($nf['path'], $tmpBin, true, $r['filename'] ?? $nf['name'], $r['mime'] ?? '', $srcMt)) {
+                    list($cBin) = inline_cache_paths($nf['path']);
+                    if (count($ready) < $maxFiles && (count($ready) === 0 || $packedBytes + $nf['size'] <= $maxBytes)) {
+                        $ready[] = array_merge($nf, ['bin' => $cBin, 'mtime' => $srcMt]);
+                        $packedBytes += $nf['size'];
+                    }
+                } elseif (file_exists($tmpBin)) {
+                    @unlink($tmpBin);
+                }
+            } elseif (file_exists($tmpBin)) {
+                @unlink($tmpBin);
+            }
+        }
+    }
+
+    if (!class_exists('ZipArchive')) {
+        http_response_code(500);
+        exit('ZipArchive indisponivel.');
+    }
+    $zipPath = UPLOAD_DIR . '/bundle_' . bin2hex(random_bytes(8)) . '.zip';
+    $zip = new ZipArchive();
+    if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        http_response_code(500);
+        exit('Erro ao criar bundle ZIP.');
+    }
+    $manifestFiles = [];
+    foreach ($ready as $rf) {
+        if (file_exists($rf['bin']) && $zip->addFile($rf['bin'], $rf['name'])) {
+            if (defined('ZipArchive::CM_STORE')) {
+                @$zip->setCompressionName($rf['name'], ZipArchive::CM_STORE);
+            }
+            $manifestFiles[] = [
+                'name' => $rf['name'],
+                'size' => (int)$rf['size'],
+                'mtime' => (int)$rf['mtime']
+            ];
+        }
+    }
+    $remainingCount = max(0, count($candidates) - count($manifestFiles));
+    $zip->addFromString('_slx_manifest.json', json_encode([
+        'path' => $davPath,
+        'files' => $manifestFiles,
+        'remaining' => $remainingCount
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    $zip->close();
+
+    $zipLen = @filesize($zipPath) ?: 0;
+    http_response_code(200);
+    header('Content-Type: application/zip');
+    header('Content-Length: ' . $zipLen);
+    header('X-SLX-Bundle-Files: ' . count($manifestFiles));
+    header('X-SLX-Bundle-Remaining: ' . $remainingCount);
+    header('Cache-Control: no-store');
+    $fp = @fopen($zipPath, 'rb');
+    if ($fp) {
+        while (!feof($fp)) {
+            echo fread($fp, 65536);
+            if (ob_get_level() > 0) @ob_flush();
+            flush();
+        }
+        fclose($fp);
+    }
+    @unlink($zipPath);
+    exit;
+}
+
 if ($method === 'PROPFIND') {
     $depth = $_SERVER['HTTP_DEPTH'] ?? '1';
     $entry = dav_find_entry($currentUser, $davPath);

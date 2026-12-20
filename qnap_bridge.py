@@ -1615,9 +1615,40 @@ def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_
 
     for c in cmds:
         run_cmd(c)
+    _sync_share_posix_acl(target_dir, write_list, read_list)
     if reload_smb:
         run_cmd(["/etc/init.d/smb.sh", "reload"])
     return True, None
+
+
+def _sync_share_posix_acl(target_dir, write_list, read_list):
+    """Alinha as ACLs POSIX da pasta com as permissoes SMB do compartilhamento.
+
+    O Samba do QNAP (vfs acl_xattr) usa estas ACLs para montar a ACL do Windows.
+    Sem elas, pastas criadas pelo agente (rodando como admin) ficam acessiveis
+    apenas ao admin via SMB, mesmo com o usuario em 'valid users'.
+    """
+    if not os.path.isdir(target_dir) or not os.path.exists("/usr/bin/setfacl"):
+        return
+    skip = {"root", "admin", "guest", "everyone"}
+    specs = []
+    for tok in write_list:
+        u = b_str(tok).strip().strip('"')
+        if u and not u.startswith("@") and u.lower() not in skip:
+            specs.append("u:%s:rwx" % u)
+            specs.append("d:u:%s:rwx" % u)
+    write_names = set(b_str(t).strip().strip('"') for t in write_list)
+    for tok in read_list:
+        u = b_str(tok).strip().strip('"')
+        if u and u not in write_names and not u.startswith("@") and u.lower() not in skip:
+            specs.append("u:%s:r-x" % u)
+            specs.append("d:u:%s:r-x" % u)
+    if not specs:
+        return
+    try:
+        run_cmd(["/usr/bin/setfacl", "-R", "-m", ",".join(specs), target_dir])
+    except Exception as exc:
+        log("setfacl falhou em %s: %s" % (target_dir, exc))
 
 
 def _apply_token_mode(valid_users, write_list, read_list, invalid_users, token, mode, protect_via_invalid=False):

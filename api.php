@@ -780,9 +780,12 @@ function slx_ps_postmount_code(string $psPayload): string {
         '$ProgressPreference = "SilentlyContinue"',
         "\$d = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{$psPayload}')) | ConvertFrom-Json",
         '$ltr = $d.letter',
-        '$prov = (Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -eq ($ltr + ":") } | Select-Object -First 1 -ExpandProperty ProviderName)',
+        '$prov = (Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID=\'" + $ltr + ":\'") -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ProviderName)',
         '$mpKeys = New-Object System.Collections.Generic.List[string]',
-        'if ($prov) { $mpKeys.Add(($prov -replace "\\\\", "#")) }',
+        'if ($prov) {',
+        '  $mpKeys.Add(($prov -replace "\\\\", "#"))',
+        '  $mpKeys.Add((($prov -replace "\\\\DavWWWRoot", "") -replace "\\\\", "#"))',
+        '}',
         'if ($d.mode -eq "webdav" -and $d.unc) {',
         '  $mpKeys.Add(($d.unc -replace "\\\\", "#"))',
         '  $mpKeys.Add((($d.unc -replace "\\\\DavWWWRoot", "") -replace "\\\\", "#"))',
@@ -812,10 +815,12 @@ function slx_ps_postmount_code(string $psPayload): string {
         '$openVbsPath = Join-Path $dir "abrir_local.vbs"',
         '$openVbsTxt = "Set args = WScript.Arguments" + "`r`n" + "u = """"" + "`r`n" + "If args.Count > 0 Then u = args(0)" + "`r`n" + "cmd = ""powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File """"" + $openPsPath + """"" """""" & u & """"""""" + "`r`n" + "CreateObject(""WScript.Shell"").Run cmd, 0, False"',
         '[System.IO.File]::WriteAllText($openVbsPath, $openVbsTxt, [System.Text.Encoding]::ASCII)',
-        '& reg.exe add "HKCU\Software\Classes\servlynx" /ve /t REG_SZ /d "URL:ServLynx Local Drive Protocol" /f 2>&1 | Out-Null',
-        '& reg.exe add "HKCU\Software\Classes\servlynx" /v "URL Protocol" /t REG_SZ /d "" /f 2>&1 | Out-Null',
-        '& reg.exe add "HKCU\Software\Classes\servlynx\DefaultIcon" /ve /t REG_SZ /d "imageres.dll,-27" /f 2>&1 | Out-Null',
-        '& reg.exe add "HKCU\Software\Classes\servlynx\shell\open\command" /ve /t REG_SZ /d ("wscript.exe """ + $openVbsPath + """ ""%1""") /f 2>&1 | Out-Null',
+        '$protoKey = "HKCU:\Software\Classes\servlynx"',
+        'foreach ($rk in @($protoKey, ($protoKey + "\DefaultIcon"), ($protoKey + "\shell\open\command"))) { if (-not (Test-Path -LiteralPath $rk)) { New-Item -Path $rk -Force -ErrorAction SilentlyContinue | Out-Null } }',
+        'Set-ItemProperty -LiteralPath $protoKey -Name "(default)" -Value "URL:ServLynx Local Drive Protocol" -Force -ErrorAction SilentlyContinue',
+        'Set-ItemProperty -LiteralPath $protoKey -Name "URL Protocol" -Value "" -Force -ErrorAction SilentlyContinue',
+        'Set-ItemProperty -LiteralPath ($protoKey + "\DefaultIcon") -Name "(default)" -Value "imageres.dll,-27" -Force -ErrorAction SilentlyContinue',
+        'Set-ItemProperty -LiteralPath ($protoKey + "\shell\open\command") -Name "(default)" -Value (\'wscript.exe "\' + $openVbsPath + \'" "%1"\') -Force -ErrorAction SilentlyContinue',
         '$unBat = Join-Path $dir ("desinstalar_" + $ltr + ".bat")',
         '$startVbs = Join-Path ([Environment]::GetFolderPath("Startup")) ("ServLynx_Drive_" + $ltr + ".vbs")',
         '$reCmd = Join-Path $dir ("reconectar_" + $ltr + ".cmd")',
@@ -839,17 +844,31 @@ function slx_ps_postmount_code(string $psPayload): string {
         '    ("net use " + $ltr + ": """ + $d.smb + """ /persistent:yes >nul 2>&1")',
         '  )',
         '} else {',
-        '  $uBat = ($d.url -replace "%", "%%")',
-        '  $mountLines = @(',
-        '    "@echo off",',
-        '    ("net use " + $ltr + ": /delete /y >nul 2>&1"),',
-        '    "cmdkey /delete:servlynx.lynxems.com.br >nul 2>&1",',
-        '    ("cmdkey /add:servlynx.lynxems.com.br /user:""" + $d.login + """ /pass:""" + $d.key + """ >nul 2>&1"),',
-        '    ("net use " + $ltr + ": """ + $uBat + """ /user:""" + $d.login + """ """ + $d.key + """ /persistent:yes >nul 2>&1"),',
-        '    "if not errorlevel 1 goto SLX_RECONN_END",',
-        '    ("net use " + $ltr + ": """ + $d.unc + """ /user:""" + $d.login + """ """ + $d.key + """ /persistent:yes >nul 2>&1"),',
-        '    ":SLX_RECONN_END"',
-        '  )',
+        '  $localUrlFile = Join-Path $dir ("local_url_" + $ltr + ".txt")',
+        '  $localUrl = ""',
+        '  if (Test-Path -LiteralPath $localUrlFile) { $localUrl = (Get-Content -LiteralPath $localUrlFile -Raw -Encoding ASCII).Trim() }',
+        '  $exePath = Join-Path $dir "ServLynxLocalDav.exe"',
+        '  if ($localUrl -and (Test-Path -LiteralPath $exePath)) {',
+        '    $mountLines = @(',
+        '      "@echo off",',
+        '      ("net use " + $ltr + ": /delete /y >nul 2>&1"),',
+        '      (\'start "" /B "\' + $exePath + \'"\'),',
+        '      (\'"\' + $exePath + \'" --wait >nul 2>&1\'),',
+        '      (\'net use \' + $ltr + \': "\' + ($localUrl -replace "%", "%%") + \'" /persistent:yes >nul 2>&1\')',
+        '    )',
+        '  } else {',
+        '    $uBat = ($d.url -replace "%", "%%")',
+        '    $mountLines = @(',
+        '      "@echo off",',
+        '      ("net use " + $ltr + ": /delete /y >nul 2>&1"),',
+        '      "cmdkey /delete:servlynx.lynxems.com.br >nul 2>&1",',
+        '      ("cmdkey /add:servlynx.lynxems.com.br /user:""" + $d.login + """ /pass:""" + $d.key + """ >nul 2>&1"),',
+        '      ("net use " + $ltr + ": """ + $uBat + """ /user:""" + $d.login + """ """ + $d.key + """ /persistent:yes >nul 2>&1"),',
+        '      "if not errorlevel 1 goto SLX_RECONN_END",',
+        '      ("net use " + $ltr + ": """ + $d.unc + """ /user:""" + $d.login + """ """ + $d.key + """ /persistent:yes >nul 2>&1"),',
+        '      ":SLX_RECONN_END"',
+        '    )',
+        '  }',
         '}',
         'if ($d.autostart) {',
         '  [System.IO.File]::WriteAllLines($reCmd, $mountLines, [System.Text.Encoding]::ASCII)',
@@ -1011,12 +1030,109 @@ if ($route === 'drive_installer') {
         'shortcut' => $desktopShortcut,
         'autostart' => $autostart,
         'url' => $webdavUrl,
+        'dav_suffix' => $davSuffix,
         'unc' => $webdavUnc,
         'smb' => $smbTarget,
         'login' => $loginUser,
         'key' => ($mode === 'webdav') ? $davKey : '',
         'nas_user' => $nasUser
     ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+    $csPath = __DIR__ . '/ServLynxLocalDav.cs';
+    $csRaw = file_exists($csPath) ? (string)@file_get_contents($csPath) : '';
+    $csB64 = $csRaw !== '' ? base64_encode($csRaw) : '';
+
+    $buildPrepCode = function (string $csB64SourceCode) use ($psPayload): string {
+        return implode("\r\n", [
+            '$ErrorActionPreference = "SilentlyContinue"',
+            '$ProgressPreference = "SilentlyContinue"',
+            "\$d = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{$psPayload}')) | ConvertFrom-Json",
+            '$dir = Join-Path $env:LOCALAPPDATA "ServLynxDrive"',
+            'New-Item -ItemType Directory -Path $dir -Force | Out-Null',
+            '$urlOut = Join-Path $dir ("local_url_" + $d.letter + ".txt")',
+            'Remove-Item -LiteralPath $urlOut -Force -ErrorAction SilentlyContinue',
+            $csB64SourceCode,
+            'if (-not $csB64) { exit 0 }',
+            '$csTxt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($csB64))',
+            '$csFile = Join-Path $dir "ServLynxLocalDav.cs"',
+            '$exeFile = Join-Path $dir "ServLynxLocalDav.exe"',
+            '$cfgFile = Join-Path $dir "agent_config.json"',
+            '$hashFile = Join-Path $dir "ServLynxLocalDav.sha256"',
+            '$sha = [System.Security.Cryptography.SHA256]::Create()',
+            '$newHash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($csTxt))).Replace("-", "").ToLowerInvariant()',
+            '$oldHash = if (Test-Path -LiteralPath $hashFile) { (Get-Content -LiteralPath $hashFile -Raw).Trim() } else { "" }',
+            '$sec = ""',
+            '$oldCfgTxt = ""',
+            'if (Test-Path -LiteralPath $cfgFile) {',
+            '  try {',
+            '    $oldCfgTxt = Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8',
+            '    $oc = $oldCfgTxt | ConvertFrom-Json',
+            '    if ($oc.local_secret -match "^slx_[0-9a-f]{32}$") { $sec = [string]$oc.local_secret }',
+            '  } catch {}',
+            '}',
+            'if (-not $sec) { $sec = "slx_" + [Guid]::NewGuid().ToString("N") }',
+            '$cfgObj = [ordered]@{ remote_dav_base = "https://servlynx.lynxems.com.br/dav.php"; login = [string]$d.login; dav_key = [string]$d.key; local_secret = $sec; port = 18745 }',
+            '$newCfgTxt = $cfgObj | ConvertTo-Json -Depth 3',
+            '$cfgChanged = ($oldCfgTxt.Trim() -ne $newCfgTxt.Trim())',
+            '$needCompile = (-not (Test-Path -LiteralPath $exeFile)) -or ($newHash -ne $oldHash)',
+            'if ($needCompile -or $cfgChanged) {',
+            '  Get-Process ServLynxLocalDav -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
+            '  Start-Sleep -Milliseconds 350',
+            '}',
+            '[System.IO.File]::WriteAllText($cfgFile, $newCfgTxt, [System.Text.UTF8Encoding]::new($false))',
+            'if ($needCompile) {',
+            '  [System.IO.File]::WriteAllText($csFile, $csTxt, [System.Text.UTF8Encoding]::new($false))',
+            '  $fw64 = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"',
+            '  $fw32 = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319"',
+            '  $fw = if (Test-Path (Join-Path $fw64 "csc.exe")) { $fw64 } elseif (Test-Path (Join-Path $fw32 "csc.exe")) { $fw32 } else { "" }',
+            '  if ($fw) {',
+            '    $csc = Join-Path $fw "csc.exe"',
+            '    $tmpExe = Join-Path $dir "ServLynxLocalDav.tmp.exe"',
+            '    & $csc /nologo /optimize /target:winexe ("/out:" + $tmpExe) ("/r:" + (Join-Path $fw "System.Web.Extensions.dll")) ("/r:" + (Join-Path $fw "System.IO.Compression.dll")) ("/r:" + (Join-Path $fw "System.IO.Compression.FileSystem.dll")) ("/r:" + (Join-Path $fw "System.Xml.dll")) $csFile 2>&1 | Out-Null',
+            '    if (Test-Path -LiteralPath $tmpExe) {',
+            '      Move-Item -LiteralPath $tmpExe -Destination $exeFile -Force',
+            '      [System.IO.File]::WriteAllText($hashFile, $newHash, [System.Text.Encoding]::ASCII)',
+            '    }',
+            '  }',
+            '}',
+            'if (-not (Test-Path -LiteralPath $exeFile)) { exit 0 }',
+            '$checkHealth = { try { $wr = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:18745/health"); $wr.Proxy = $null; $wr.Timeout = 1500; $rp = $wr.GetResponse(); $ok = ([int]$rp.StatusCode -eq 200); $rp.Close(); return $ok } catch { return $false } }',
+            '$healthy = $false',
+            'if (-not $needCompile -and -not $cfgChanged) { $healthy = (& $checkHealth) }',
+            'if (-not $healthy) {',
+            '  Get-Process ServLynxLocalDav -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
+            '  Start-Sleep -Milliseconds 250',
+            '  $startedDetached = $false',
+            '  try {',
+            '    $tnL = "ServLynxLocalDavStart"',
+            '    & schtasks.exe /Create /TN $tnL /SC ONCE /ST 00:00 /TR (\'"\' + $exeFile + \'"\') /F 2>&1 | Out-Null',
+            '    if ($LASTEXITCODE -eq 0) {',
+            '      & schtasks.exe /Run /TN $tnL 2>&1 | Out-Null',
+            '      Start-Sleep -Milliseconds 400',
+            '      & schtasks.exe /Delete /TN $tnL /F 2>&1 | Out-Null',
+            '      $startedDetached = $true',
+            '    }',
+            '  } catch {}',
+            '  if (-not $startedDetached) {',
+            '    try { $wsh = New-Object -ComObject WScript.Shell; $wsh.Run(\'"\' + $exeFile + \'"\', 0, $false) | Out-Null } catch { Start-Process -FilePath $exeFile -WindowStyle Hidden }',
+            '  }',
+            '  for ($i = 0; $i -lt 30; $i++) {',
+            '    Start-Sleep -Milliseconds 200',
+            '    if (& $checkHealth) { $healthy = $true; break }',
+            '  }',
+            '}',
+            'if ($healthy) {',
+            '  $localUrl = "http://localhost:18745/" + $sec + "/dav" + [string]$d.dav_suffix',
+            '  [System.IO.File]::WriteAllText($urlOut, $localUrl, [System.Text.Encoding]::ASCII)',
+            '}'
+        ]);
+    };
+
+    $psPrepFromMarker = $buildPrepCode(
+        "\$rawBat=[System.IO.File]::ReadAllText(\$env:SLX_BAT_SELF,[System.Text.Encoding]::UTF8);\$ms='###SLX_'+'CS_B64###';\$me='###SLX_'+'END_CS###';\$mi=\$rawBat.IndexOf(\$ms)+\$ms.Length;\$mj=\$rawBat.IndexOf(\$me,\$mi);\$csB64=\$rawBat.Substring(\$mi,\$mj-\$mi).Trim()"
+    );
+    $psPrepB64 = slx_utf16le_base64($psPrepFromMarker);
+    $psPrepInline = ($csB64 !== '') ? $buildPrepCode("\$csB64 = @'\r\n{$csB64}\r\n'@") : '';
 
     $psPostMount = slx_ps_postmount_code($psPayload);
     $psPostMountB64 = slx_utf16le_base64($psPostMount);
@@ -1077,17 +1193,21 @@ if ($route === 'drive_installer') {
             '    }',
             '  }',
             '  & net use "${ltr}:" /delete /y 2>$null | Out-Null',
-            '  & cmdkey /delete:servlynx.lynxems.com.br 2>$null | Out-Null',
-            '  & cmdkey /add:servlynx.lynxems.com.br ("/user:" + $d.login) ("/pass:" + $d.key) 2>$null | Out-Null',
-            '  Write-Host "Conectando via WebDAV Seguro HTTPS..."',
-            '  & net use "${ltr}:" "$($d.url)" ("/user:" + $d.login) "$($d.key)" /persistent:yes',
-            '  if ($LASTEXITCODE -ne 0) {',
-            '    Start-Sleep -Seconds 3',
-            '    & net use "${ltr}:" "$($d.url)" ("/user:" + $d.login) "$($d.key)" /persistent:yes',
+            ($psPrepInline !== '' ? "  Write-Host \"Preparando Conector Local com Cache CAD ServLynx...\"\r\n" . $psPrepInline : ''),
+            '  $localUrlFile = Join-Path (Join-Path $env:LOCALAPPDATA "ServLynxDrive") ("local_url_" + $ltr + ".txt")',
+            '  $localMountUrl = if (Test-Path -LiteralPath $localUrlFile) { (Get-Content -LiteralPath $localUrlFile -Raw -Encoding ASCII).Trim() } else { "" }',
+            '  if ($localMountUrl) {',
+            '    Write-Host "Conectando unidade ${ltr}: via Conector Local com Cache CAD..."',
+            '    & net use "${ltr}:" "$localMountUrl" /persistent:yes',
+            '    if ($LASTEXITCODE -ne 0) { Start-Sleep -Seconds 2; & net use "${ltr}:" "$localMountUrl" /persistent:yes }',
             '  }',
-            '  if ($LASTEXITCODE -ne 0) {',
-            '    Write-Host "Tentando caminho UNC SSL alternativo..." -ForegroundColor Yellow',
-            '    & net use "${ltr}:" "$($d.unc)" ("/user:" + $d.login) "$($d.key)" /persistent:yes',
+            '  if (-not $localMountUrl -or $LASTEXITCODE -ne 0) {',
+            '    & cmdkey /delete:servlynx.lynxems.com.br 2>$null | Out-Null',
+            '    & cmdkey /add:servlynx.lynxems.com.br ("/user:" + $d.login) ("/pass:" + $d.key) 2>$null | Out-Null',
+            '    Write-Host "Conectando via WebDAV Seguro HTTPS..."',
+            '    & net use "${ltr}:" "$($d.url)" ("/user:" + $d.login) "$($d.key)" /persistent:yes',
+            '    if ($LASTEXITCODE -ne 0) { Start-Sleep -Seconds 3; & net use "${ltr}:" "$($d.url)" ("/user:" + $d.login) "$($d.key)" /persistent:yes }',
+            '    if ($LASTEXITCODE -ne 0) { Write-Host "Tentando caminho UNC SSL alternativo..." -ForegroundColor Yellow; & net use "${ltr}:" "$($d.unc)" ("/user:" + $d.login) "$($d.key)" /persistent:yes }',
             '  }',
             '} else {',
             '  & net use "${ltr}:" /delete /y 2>$null | Out-Null',
@@ -1128,10 +1248,15 @@ if ($route === 'drive_installer') {
 
     if ($mode === 'smb') {
         $batLines[] = "echo Conectando na rede local da empresa - QNAP SMB: {$smbBat}";
+        $batLines[] = 'net use \\\\192.168.15.44\\IPC$ /delete /y >nul 2>&1';
         if ($nasBat !== '') {
-            $batLines[] = "echo Dica: se o Windows pedir usuario de rede, informe: {$nasBat}";
+            $batLines[] = "echo Digite a senha do QNAP do usuario {$nasBat} (nada aparece enquanto digita) e tecle Enter:";
+            $batLines[] = "cmdkey /add:192.168.15.44 /user:192.168.15.44\\{$nasBat} /pass";
+            $batLines[] = "net use {$letter}: \"{$smbBat}\" /persistent:yes";
+        } else {
+            $batLines[] = 'echo Quando pedir, informe seu usuario do QNAP no formato 192.168.15.44\\USUARIO e a senha do QNAP.';
+            $batLines[] = "net use {$letter}: \"{$smbBat}\" /persistent:yes";
         }
-        $batLines[] = "net use {$letter}: \"{$smbBat}\" /persistent:yes";
         $batLines[] = 'if not errorlevel 1 goto MOUNT_OK';
         $batLines[] = 'echo.';
         $batLines[] = 'echo [Aviso] Falha na conexao SMB local. Verifique se voce esta na mesma rede do QNAP ou use o modo WebDAV HTTPS.';
@@ -1157,6 +1282,20 @@ if ($route === 'drive_installer') {
         $batLines[] = $slxBatMarkerCmd('UAC');
         $batLines[] = 'timeout /t 4 /nobreak >nul';
         $batLines[] = ':AFTER_UAC';
+        if ($csB64 !== '') {
+            $batLines[] = 'echo Preparando Conector Local com Cache CAD ServLynx...';
+            $batLines[] = $slxBatMarkerCmd('PREP');
+            $batLines[] = 'set "SLX_LOCAL_URL="';
+            $batLines[] = "if exist \"%LOCALAPPDATA%\\ServLynxDrive\\local_url_{$letter}.txt\" set /p SLX_LOCAL_URL=<\"%LOCALAPPDATA%\\ServLynxDrive\\local_url_{$letter}.txt\"";
+            $batLines[] = 'if not defined SLX_LOCAL_URL goto TRY_REMOTE_WEBDAV';
+            $batLines[] = "echo Conectando unidade {$letter}: via Conector Local com Cache CAD...";
+            $batLines[] = "net use {$letter}: \"%SLX_LOCAL_URL%\" /persistent:yes";
+            $batLines[] = 'if not errorlevel 1 goto MOUNT_OK';
+            $batLines[] = 'timeout /t 2 /nobreak >nul';
+            $batLines[] = "net use {$letter}: \"%SLX_LOCAL_URL%\" /persistent:yes";
+            $batLines[] = 'if not errorlevel 1 goto MOUNT_OK';
+        }
+        $batLines[] = ':TRY_REMOTE_WEBDAV';
         $batLines[] = 'cmdkey /delete:servlynx.lynxems.com.br >nul 2>&1';
         $batLines[] = "cmdkey /add:servlynx.lynxems.com.br /user:\"{$loginBat}\" /pass:\"{$davKey}\" >nul 2>&1";
         $batLines[] = "echo Conectando unidade {$letter}: via WebDAV Seguro HTTPS...";
@@ -1185,6 +1324,14 @@ if ($route === 'drive_installer') {
     $batLines[] = '###SLX_UAC_B64###';
     $batLines[] = $uacWrapperB64;
     $batLines[] = '###SLX_END_UAC###';
+    if ($csB64 !== '') {
+        $batLines[] = '###SLX_PREP_B64###';
+        $batLines[] = $psPrepB64;
+        $batLines[] = '###SLX_END_PREP###';
+        $batLines[] = '###SLX_CS_B64###';
+        $batLines[] = $csB64;
+        $batLines[] = '###SLX_END_CS###';
+    }
     $batLines[] = '###SLX_PM_B64###';
     $batLines[] = $psPostMountB64;
     $batLines[] = '###SLX_END_PM###';
