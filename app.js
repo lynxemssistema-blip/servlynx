@@ -3254,6 +3254,7 @@
             <td>
               <div style="display:flex;gap:5px;flex-wrap:wrap">
                 <button class="btn-sm" onclick="window.__editUser('${escapeHtml(u.id)}')">🔐 Editar &amp; Acessos</button>
+                <button class="btn-sm" onclick="window.__downloadUserInstaller('${escapeHtml(u.id)}')" title="Baixar instalador Y: (Tailscale + SMB) para este usuário">💿 Instalador Y:</button>
                 <button class="btn-sm" onclick="window.__sendUserCredentials('${escapeHtml(u.id)}')" title="Enviar login e senha por E-mail ou WhatsApp">📨 Enviar Acesso</button>
                 ${(u.id !== state.user?.id && !isMaster) ? `<button class="btn-danger-sm" onclick="window.__deleteUser('${escapeHtml(u.id)}', '${escapeHtml(u.name)}')">Excluir</button>` : ''}
               </div>
@@ -3426,7 +3427,7 @@
         <label>${isEdit ? 'Senha de Acesso (altere ou deixe como está para manter)' : 'Senha de Acesso'}</label>
         <div class="pass-gen-row">
           <div class="password-wrap">
-            <input type="password" id="usrPass" autocomplete="new-password" value="${escapeHtml(isEdit ? (existing?.plain_password || '') : '')}" placeholder="${isEdit && !existing?.plain_password ? 'Digite uma nova senha ou gere abaixo' : 'Mínimo 4 caracteres'}" />
+            <input type="password" id="usrPass" autocomplete="new-password" value="${escapeHtml(isEdit ? (existing?.plain_password || '') : '')}" placeholder="${isEdit && !existing?.plain_password ? 'Digite uma nova senha ou gere abaixo' : 'Mínimo 8 caracteres'}" />
             <button type="button" id="btnToggleUsrPass" class="btn-eye" title="Mostrar/ocultar senha">👁</button>
           </div>
           <button type="button" id="btnUsrGenPass" class="btn-secondary" title="Gerar senha automática">🎲 Gerar</button>
@@ -3682,6 +3683,44 @@
     if (u) openUserModal(u);
   };
 
+  window.__downloadUserInstaller = (id) => {
+    const u = usersListCache.find((x) => x.id === id);
+    if (!u) return;
+    let targetPath = '/Servidor Eco';
+    if (u.role !== 'admin') {
+      const allowed = Array.isArray(u.allowed_shares) ? u.allowed_shares : [];
+      const pa = u.path_access && typeof u.path_access === 'object' ? u.path_access : {};
+      if (!allowed.includes('*') && !allowed.includes('Servidor Eco')) {
+        if (allowed.length) {
+          targetPath = '/' + String(allowed[0]).replace(/^\/+/, '');
+        } else {
+          const okKey = Object.keys(pa).find((k) => pa[k] === 'rw' || pa[k] === 'ro');
+          if (okKey) targetPath = okKey;
+        }
+      }
+    }
+    const qs = new URLSearchParams({
+      route: 'drive_installer',
+      action: 'mount',
+      format: 'bat',
+      mode: 'tailscale',
+      letter: 'Y',
+      path: targetPath,
+      user_id: u.id,
+      desktop_shortcut: '1',
+      autostart: '1',
+      token: state.token || ''
+    });
+    const a = document.createElement('a');
+    a.href = `${window.location.origin}/api.php?${qs.toString()}`;
+    const safeName = String(u.nas_username || u.name || 'Usuario').replace(/[^a-zA-Z0-9_\-]+/g, '_');
+    a.download = `Instalar_Drive_Y_${safeName}.bat`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast(`Instalador Y: de ${u.name} baixado! (Sem senha embutida)`, 'ok');
+  };
+
   window.__deleteUser = (id, name) => {
     const u = usersListCache.find((x) => x.id === id);
     const nasU = u?.nas_username || '';
@@ -3885,8 +3924,8 @@
             toast('Marque ao menos um canal (E-mail ou WhatsApp).', 'err');
             return;
           }
-          if (!passVal || passVal.length < 4) {
-            toast('Informe ou gere uma senha com pelo menos 4 caracteres.', 'err');
+          if (!passVal || passVal.length < 8) {
+            toast('Informe ou gere uma senha com pelo menos 8 caracteres.', 'err');
             return;
           }
           const password_override = (passVal !== savedPass) ? passVal : '';
@@ -4060,7 +4099,7 @@
         <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px">
           <div class="form-group" style="margin-bottom:0">
             <label for="fpNewPass">Nova Senha</label>
-            <input type="password" id="fpNewPass" autocomplete="new-password" placeholder="Mínimo 4 caracteres" />
+            <input type="password" id="fpNewPass" autocomplete="new-password" placeholder="Mínimo 8 caracteres" />
           </div>
           <div class="form-group" style="margin-bottom:0">
             <label for="fpNewPassConfirm">Confirmar Nova Senha</label>
@@ -4082,8 +4121,8 @@
             toast('Informe seu usuário e o código de 6 dígitos recebido.', 'err');
             return;
           }
-          if (new_password.length < 4) {
-            toast('A nova senha deve ter no mínimo 4 caracteres.', 'err');
+          if (new_password.length < 8) {
+            toast('A nova senha deve ter no mínimo 8 caracteres.', 'err');
             return;
           }
           if (new_password !== confirm) {
@@ -4140,7 +4179,7 @@
       </div>
       <div class="form-group">
         <label for="cpNewPass">Nova Senha</label>
-        <input type="password" id="cpNewPass" autocomplete="new-password" placeholder="Mínimo 4 caracteres" />
+        <input type="password" id="cpNewPass" autocomplete="new-password" placeholder="Mínimo 8 caracteres" />
       </div>
       <div class="form-group" style="margin-bottom:0">
         <label for="cpNewPassConfirm">Confirmar Nova Senha</label>
@@ -4160,8 +4199,8 @@
             toast('Informe usuário e senha atual.', 'err');
             return;
           }
-          if (new_password.length < 4) {
-            toast('A nova senha deve ter no mínimo 4 caracteres.', 'err');
+          if (new_password.length < 8) {
+            toast('A nova senha deve ter no mínimo 8 caracteres.', 'err');
             return;
           }
           if (new_password !== confirm) {
@@ -4205,7 +4244,7 @@
       </div>
       <div class="form-group">
         <label>Nova Senha (deixe em branco se quiser manter a atual)</label>
-        <input type="password" id="profNewPass" placeholder="Mínimo 4 caracteres" autocomplete="new-password" />
+        <input type="password" id="profNewPass" placeholder="Mínimo 8 caracteres" autocomplete="new-password" />
       </div>
       <div class="form-group">
         <label>Confirmar Nova Senha</label>
@@ -4233,8 +4272,8 @@
             toast('Preencha o nome e o login/e-mail.', 'err');
             return;
           }
-          if (newPass && newPass.length < 4) {
-            toast('A nova senha deve ter no mínimo 4 caracteres.', 'err');
+          if (newPass && newPass.length < 8) {
+            toast('A nova senha deve ter no mínimo 8 caracteres.', 'err');
             return;
           }
           if (newPass !== confirmPass) {
@@ -4554,21 +4593,21 @@
     });
     if (!seenPaths.size) pushPathOpt('/Public', '🗂️ /Public');
 
-    const savedLetterRaw = (localStorage.getItem('servlynx_drive_letter') || 'L').toUpperCase();
-    const savedLetter = /^[E-Z]$/.test(savedLetterRaw) ? savedLetterRaw : 'L';
+    const savedLetterRaw = (localStorage.getItem('servlynx_drive_letter') || 'Y').toUpperCase();
+    const savedLetter = /^[E-Z]$/.test(savedLetterRaw) ? savedLetterRaw : 'Y';
     const letters = 'EFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
     showModal('💿 Instalar Drive de Rede no Windows & App', `
       <div class="drive-option-card">
         <h4>1. Instalar Pasta como Drive Local no Windows (Abrir e Salvar em Qualquer Programa)</h4>
-        <div class="drive-feature-chips">
-          <span class="drive-feature-chip">✓ WebClient + 4 GB + Pastas Grandes</span>
+        <div class="drive-feature-chips" id="drvFeatureChips">
+          <span class="drive-feature-chip">✓ Tailscale + SMB3 Direto (Alta Velocidade)</span>
           <span class="drive-feature-chip">✓ SolidWorks / AutoCAD / Office / PDF</span>
+          <span class="drive-feature-chip">✓ Permissões exatas por usuário e subpasta</span>
           <span class="drive-feature-chip">✓ Reconexão ao ligar o PC</span>
-          <span class="drive-feature-chip">✓ Chave exclusiva sem expor senha</span>
-          <span class="drive-feature-chip">✓ Abrir direto do navegador no PC (sem baixar)</span>
+          <span class="drive-feature-chip">✓ Sem senha salva no arquivo baixado</span>
         </div>
-        <p>Escolha a pasta principal do QNAP e uma letra fixa igual em todos os PCs (ex: <strong>Y:</strong>). <strong>Dica SolidWorks / CAD:</strong> para arquivos multi-referenciais (<code>.SLDASM</code> / <code>.SLDDRW</code>), mapeie sempre a <strong>Pasta Principal</strong> (ex: <code>/Servidor Eco</code>) ou a <strong>Raiz (/)</strong> na mesma letra em todos os computadores, evitando perder endereços de peças entre subpastas.</p>
+        <p>Escolha a pasta principal do QNAP e uma letra fixa igual em todos os PCs (ex: <strong>Y:</strong>). <strong>Dica SolidWorks / CAD:</strong> para arquivos multi-referenciais (<code>.SLDASM</code> / <code>.SLDDRW</code>), mapeie sempre a <strong>Pasta Principal</strong> (ex: <code>/Servidor Eco</code>) na mesma letra em todos os computadores, evitando perder endereços de peças entre subpastas.</p>
 
         <div class="form-group" style="margin-bottom:8px">
           <label for="drvPathSel">Pasta ou Subdiretório de Destino</label>
@@ -4581,14 +4620,15 @@
           <div class="form-group" style="margin-bottom:0">
             <label for="drvLetterSel">Letra do Drive Livre no Windows</label>
             <select id="drvLetterSel">
-              ${letters.map((lt) => `<option value="${lt}" ${lt === savedLetter ? 'selected' : ''}>Unidade ${lt}: ${lt === 'L' ? '(Padrão — escolha outra se já estiver em uso)' : ''}</option>`).join('')}
+              ${letters.map((lt) => `<option value="${lt}" ${lt === savedLetter ? 'selected' : ''}>Unidade ${lt}: ${lt === 'Y' ? '(Padrão recomendado)' : ''}</option>`).join('')}
             </select>
-            <small style="display:block;margin-top:3px;font-size:11px;color:var(--text-muted)">Escolha uma letra livre no seu PC (ex: S:, X:, Y:, Z:).</small>
+            <small style="display:block;margin-top:3px;font-size:11px;color:var(--text-muted)">Escolha uma letra livre no seu PC (recomendado: Y:).</small>
           </div>
           <div class="form-group" style="margin-bottom:0">
             <label for="drvModeSel">Modo de Conexão</label>
             <select id="drvModeSel">
-              <option value="webdav" selected>🌐 WebDAV Seguro HTTPS (Qualquer lugar)</option>
+              <option value="tailscale" selected>⚡ Acesso Direto Rápido — Tailscale + SMB (Recomendado)</option>
+              <option value="webdav">🌐 WebDAV Seguro HTTPS (Sem instalar Tailscale)</option>
               <option value="smb">🏢 Rede Local QNAP SMB (Somente empresa)</option>
             </select>
           </div>
@@ -4615,12 +4655,12 @@
           <button type="button" class="btn-secondary" id="btnWatchDriveTutorial">🎬 Assistir Vídeo Tutorial</button>
         </div>
 
-        <div class="drive-steps-box">
+        <div class="drive-steps-box" id="drvStepsBox">
           <strong>Como instalar em 3 passos (1 única vez por computador):</strong>
           <ol>
-            <li>Clique em <strong>Baixar Instalador do Drive</strong> acima e execute com <strong>duplo clique normal</strong> (não precisa usar "Executar como administrador").</li>
-            <li>Se o Windows exibir SmartScreen ou UAC para ajustar o WebDAV (4 GB / timeout), clique em <em>"Mais informações" → "Executar assim mesmo"</em> e <em>Sim</em>.</li>
-            <li>Pronto! O drive <strong id="drvLtrStep">${savedLetter}:</strong> abre no Explorer, reconecta ao ligar o PC e aparece em <strong>Abrir / Salvar como</strong> de qualquer programa.</li>
+            <li>Clique em <strong>Baixar Instalador do Drive</strong> acima e execute com <strong>duplo clique normal</strong>.</li>
+            <li>O instalador configura o Tailscale automaticamente (na 1ª vez aguarda o administrador clicar em <em>Aprovar</em> no painel) e protege perfis OpenVPN se existirem.</li>
+            <li>Digite sua senha do ServLynx 1 única vez (salva com segurança no Cofre do Windows, nunca no arquivo). Pronto: <strong id="drvLtrStep">${savedLetter}:</strong> abre direto com suas permissões exatas!</li>
           </ol>
         </div>
 
@@ -4673,8 +4713,8 @@
     let labelEdited = false;
     const buildInstallerUrl = (actionType, formatType = 'bat') => {
       const selPath = $('drvPathSel')?.value || '/';
-      const ltr = $('drvLetterSel')?.value || 'L';
-      const mode = $('drvModeSel')?.value || 'webdav';
+      const ltr = $('drvLetterSel')?.value || 'Y';
+      const mode = $('drvModeSel')?.value || 'tailscale';
       const lbl = ($('drvLabelInput')?.value || '').trim() || defaultDriveLabel(selPath);
       const desk = $('chkDrvDesktopShortcut')?.checked ? '1' : '0';
       const auto = $('chkDrvAutoStart')?.checked ? '1' : '0';
@@ -4695,7 +4735,8 @@
 
     const syncDrivePreview = () => {
       const selPath = $('drvPathSel')?.value || '/';
-      const ltr = $('drvLetterSel')?.value || 'L';
+      const ltr = $('drvLetterSel')?.value || 'Y';
+      const mode = $('drvModeSel')?.value || 'tailscale';
       localStorage.setItem('servlynx_drive_letter', ltr);
       if (!labelEdited && $('drvLabelInput')) {
         $('drvLabelInput').value = defaultDriveLabel(selPath);
@@ -4704,6 +4745,43 @@
       if ($('btnDlBatInstaller')) $('btnDlBatInstaller').textContent = `📥 Baixar Instalador do Drive (${ltr}:)`;
       if ($('btnDlUnmountBat')) $('btnDlUnmountBat').textContent = `🔌 Baixar Desinstalador (${ltr}:)`;
       if ($('drvLtrStep')) $('drvLtrStep').textContent = `${ltr}:`;
+      if ($('drvFeatureChips')) {
+        $('drvFeatureChips').innerHTML = mode === 'tailscale'
+          ? `<span class="drive-feature-chip">✓ Tailscale + SMB3 Direto (Alta Velocidade)</span>
+             <span class="drive-feature-chip">✓ SolidWorks / AutoCAD / Office / PDF</span>
+             <span class="drive-feature-chip">✓ Permissões exatas por usuário e subpasta</span>
+             <span class="drive-feature-chip">✓ Reconexão ao ligar o PC</span>
+             <span class="drive-feature-chip">✓ Sem senha salva no arquivo baixado</span>`
+          : mode === 'smb'
+            ? `<span class="drive-feature-chip">✓ Rede Local QNAP SMB3</span>
+               <span class="drive-feature-chip">✓ Permissões exatas por usuário e subpasta</span>
+               <span class="drive-feature-chip">✓ Somente dentro da rede da empresa</span>`
+            : `<span class="drive-feature-chip">✓ WebClient + 4 GB + Pastas Grandes</span>
+               <span class="drive-feature-chip">✓ Qualquer lugar (sem instalar Tailscale)</span>
+               <span class="drive-feature-chip">✓ Chave exclusiva sem expor senha</span>
+               <span class="drive-feature-chip">✓ Reconexão ao ligar o PC</span>`;
+      }
+      if ($('drvStepsBox')) {
+        $('drvStepsBox').innerHTML = mode === 'tailscale'
+          ? `<strong>Como instalar em 3 passos (1 única vez por computador):</strong>
+             <ol>
+               <li>Clique em <strong>Baixar Instalador do Drive</strong> acima e execute com <strong>duplo clique normal</strong>.</li>
+               <li>O instalador configura o Tailscale automaticamente (na 1ª vez aguarda o administrador clicar em <em>Aprovar</em> no painel) e protege perfis OpenVPN se existirem.</li>
+               <li>Digite sua senha do ServLynx 1 única vez (salva no Cofre do Windows, nunca no arquivo). Pronto: <strong>${ltr}:</strong> abre direto com suas permissões exatas!</li>
+             </ol>`
+          : mode === 'smb'
+            ? `<strong>Como instalar na rede local da empresa:</strong>
+               <ol>
+                 <li>Baixe o instalador e dê <strong>duplo clique normal</strong> estando na mesma rede do QNAP.</li>
+                 <li>Digite a senha do seu usuário QNAP 1 única vez. Pronto: <strong>${ltr}:</strong> abre no Explorer com suas permissões!</li>
+               </ol>`
+            : `<strong>Como instalar em 3 passos (1 única vez por computador):</strong>
+               <ol>
+                 <li>Clique em <strong>Baixar Instalador do Drive</strong> acima e execute com <strong>duplo clique normal</strong> (não precisa usar "Executar como administrador").</li>
+                 <li>Se o Windows exibir SmartScreen ou UAC para ajustar o WebDAV (4 GB / timeout), clique em <em>"Mais informações" → "Executar assim mesmo"</em> e <em>Sim</em>.</li>
+                 <li>Pronto! O drive <strong>${ltr}:</strong> abre no Explorer, reconecta ao ligar o PC e aparece em <strong>Abrir / Salvar como</strong> de qualquer programa.</li>
+               </ol>`;
+      }
       if ($('drvPsOneLiner')) {
         const psUrl = buildInstallerUrl('mount', 'ps1');
         $('drvPsOneLiner').value = `powershell -ExecutionPolicy Bypass -Command "irm '${psUrl}' | iex"`;
@@ -4746,7 +4824,7 @@
 
     const triggerBatDownload = (actionType) => {
       const selPath = $('drvPathSel')?.value || '/';
-      const ltr = $('drvLetterSel')?.value || 'L';
+      const ltr = $('drvLetterSel')?.value || 'Y';
       saveMappedDriveEntry(ltr, actionType === 'unmount' ? null : selPath);
       const url = buildInstallerUrl(actionType, 'bat');
       const a = document.createElement('a');

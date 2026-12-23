@@ -245,7 +245,11 @@ function user_matches_login($u, $login) {
     $email = (string)($u['email'] ?? '');
     $username = (string)($u['username'] ?? '');
     $name = (string)($u['name'] ?? '');
+    $nasUser = (string)($u['nas_username'] ?? '');
     if (strcasecmp($email, $login) === 0 || strcasecmp($username, $login) === 0) {
+        return true;
+    }
+    if ($nasUser !== '' && strcasecmp($nasUser, $login) === 0) {
         return true;
     }
     if ($name !== '' && strcasecmp($name, $login) === 0) {
@@ -1498,7 +1502,7 @@ function build_user_credentials_messages($u, $plainPassword, $customNote = '') {
         </div>
         <div style="padding:22px 24px;font-size:14px;line-height:1.55">
           <p style="margin-top:0">Olá, <strong>' . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . '</strong>!</p>
-          <p>Abaixo estão seus dados completos para acessar os arquivos da empresa pelo navegador, celular ou como Disco Rígido (Unidade L:) no Windows:</p>
+          <p>Abaixo estão seus dados completos para acessar os arquivos da empresa pelo navegador, celular ou como Disco Rígido (Unidade Y:) no Windows:</p>
           <table style="width:100%;border-collapse:collapse;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px">
             <tr><td style="padding:9px 12px;border-bottom:1px solid #e2e8f0;color:#475569;width:38%">Portal Web / App</td><td style="padding:9px 12px;border-bottom:1px solid #e2e8f0"><a href="https://servlynx.lynxems.com.br" style="color:#0067c0;font-weight:600">https://servlynx.lynxems.com.br</a></td></tr>
             <tr><td style="padding:9px 12px;border-bottom:1px solid #e2e8f0;color:#475569">Disco Rígido WebDAV</td><td style="padding:9px 12px;border-bottom:1px solid #e2e8f0"><code>https://servlynx.lynxems.com.br/dav</code></td></tr>

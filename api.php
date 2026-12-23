@@ -837,7 +837,17 @@ function slx_ps_postmount_code(string $psPayload): string {
         '  "if /i not ""%SLX_NO_PAUSE%""==""1"" pause"',
         ')',
         '[System.IO.File]::WriteAllLines($unBat, $uLines, [System.Text.Encoding]::ASCII)',
-        'if ($d.mode -eq "smb") {',
+        'if ($d.mode -eq "tailscale") {',
+        '  $localUrlFile = Join-Path $dir ("local_url_" + $ltr + ".txt")',
+        '  Remove-Item -LiteralPath $localUrlFile -Force -ErrorAction SilentlyContinue',
+        '  Get-Process ServLynxLocalDav -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
+        '  $mountLines = @(',
+        '    "@echo off",',
+        '    ("if exist " + $ltr + ":\ goto :eof"),',
+        '    "timeout /t 15 /nobreak >nul",',
+        '    ("net use " + $ltr + ": """ + $d.ts_smb + """ /persistent:yes >nul 2>&1")',
+        '  )',
+        '} elseif ($d.mode -eq "smb") {',
         '  $mountLines = @(',
         '    "@echo off",',
         '    ("net use " + $ltr + ": /delete /y >nul 2>&1"),',
@@ -911,8 +921,25 @@ if ($route === 'drive_installer') {
         $legacyShare = preg_replace('/[^a-zA-Z0-9_\-\s]/', '', trim((string)$_GET['share']));
         $rawPath = $legacyShare !== '' ? '/' . $legacyShare : '/';
     }
+    $targetUser = $currentUser;
+    if (($currentUser['role'] ?? '') === 'admin' && !empty($_GET['user_id'])) {
+        $reqUid = trim((string)$_GET['user_id']);
+        $allUsers = init_users_if_empty();
+        $foundUser = null;
+        foreach ($allUsers as $uRow) {
+            if (($uRow['id'] ?? '') === $reqUid) {
+                $foundUser = $uRow;
+                break;
+            }
+        }
+        if (!$foundUser) {
+            json_out(['ok' => false, 'error' => 'Usuario alvo nao encontrado.'], 404);
+        }
+        $targetUser = $foundUser;
+    }
+
     $targetPath = normalize_rel_path($rawPath !== '' ? $rawPath : '/');
-    $targetPath = assert_path_allowed($currentUser, $targetPath, 'list');
+    $targetPath = assert_path_allowed($targetUser, $targetPath, 'list');
 
     $letter = strtoupper(preg_replace('/[^a-zA-Z]/', '', (string)($_GET['letter'] ?? 'L')));
     if (!preg_match('/^[E-Z]$/', $letter)) {
@@ -925,7 +952,7 @@ if ($route === 'drive_installer') {
     }
 
     $mode = strtolower(trim((string)($_GET['mode'] ?? 'webdav')));
-    if (!in_array($mode, ['webdav', 'smb'], true)) {
+    if (!in_array($mode, ['tailscale', 'webdav', 'smb'], true)) {
         $mode = 'webdav';
     }
 
@@ -993,9 +1020,18 @@ if ($route === 'drive_installer') {
         exit;
     }
 
-    $davKey = ensure_user_dav_key($currentUser['id'], false);
-    $loginUser = (string)($currentUser['email'] ?? ($currentUser['username'] ?? ''));
-    $nasUser = (string)($currentUser['nas_username'] ?? '');
+    $davKey = ensure_user_dav_key($targetUser['id'], false);
+    $loginUser = (string)($targetUser['email'] ?? ($targetUser['username'] ?? ''));
+    $nasUser = (string)($targetUser['nas_username'] ?? '');
+
+    $tsHost = trim((string)slx_secret('tailscale_host', 'SERVLYNX_TAILSCALE_HOST'));
+    if ($tsHost === '' || strtoupper($tsHost) === 'CHANGE_ME') {
+        $tsHost = 'servidor-eco';
+    }
+    $tsAuthKey = trim((string)slx_secret('tailscale_auth_key', 'SERVLYNX_TAILSCALE_AUTH_KEY'));
+    if (strtoupper($tsAuthKey) === 'CHANGE_ME') {
+        $tsAuthKey = '';
+    }
 
     $segs = ($targetPath === '/') ? [] : explode('/', ltrim($targetPath, '/'));
     $encSegs = array_map('rawurlencode', $segs);
@@ -1006,17 +1042,24 @@ if ($route === 'drive_installer') {
 
     if (count($segs) === 0) {
         $smbShare = 'Public';
-        if (!in_array('*', $currentUser['allowed_shares'] ?? [], true) && !empty($currentUser['allowed_shares'][0])) {
-            $smbShare = (string)$currentUser['allowed_shares'][0];
+        $tAllowed = is_array($targetUser['allowed_shares'] ?? null) ? $targetUser['allowed_shares'] : [];
+        if (in_array('*', $tAllowed, true) || in_array('Servidor Eco', $tAllowed, true)) {
+            $smbShare = 'Servidor Eco';
+        } elseif (!empty($tAllowed[0])) {
+            $smbShare = (string)$tAllowed[0];
         }
         $smbTarget = '\\\\192.168.15.44\\' . $smbShare;
+        $tsTarget = '\\\\' . $tsHost . '\\' . $smbShare;
     } else {
         $smbTarget = '\\\\192.168.15.44\\' . implode('\\', $segs);
+        $tsTarget = '\\\\' . $tsHost . '\\' . implode('\\', $segs);
     }
 
     $davUrlBat = slx_bat_escape($webdavUrl);
     $davUncBat = slx_bat_escape($webdavUnc);
     $smbBat = slx_bat_escape($smbTarget);
+    $tsHostBat = slx_bat_escape($tsHost);
+    $tsSmbBat = slx_bat_escape($tsTarget);
     $loginBat = slx_bat_escape($loginUser);
     $nasBat = slx_bat_escape($nasUser);
     $targetDisplayBat = slx_bat_escape($targetPath);
@@ -1033,6 +1076,9 @@ if ($route === 'drive_installer') {
         'dav_suffix' => $davSuffix,
         'unc' => $webdavUnc,
         'smb' => $smbTarget,
+        'ts_host' => $tsHost,
+        'ts_smb' => $tsTarget,
+        'ts_auth_key' => ($mode === 'tailscale') ? $tsAuthKey : '',
         'login' => $loginUser,
         'key' => ($mode === 'webdav') ? $davKey : '',
         'nas_user' => $nasUser
@@ -1137,6 +1183,108 @@ if ($route === 'drive_installer') {
     $psPostMount = slx_ps_postmount_code($psPayload);
     $psPostMountB64 = slx_utf16le_base64($psPostMount);
 
+    $tsInstallElevatedCmd = implode("\r\n", [
+        '$ErrorActionPreference = "SilentlyContinue"',
+        '$ProgressPreference = "SilentlyContinue"',
+        '$tsExe = "C:\\Program Files\\Tailscale\\tailscale.exe"',
+        'if (-not (Test-Path -LiteralPath $tsExe)) {',
+        '  if (Get-Command winget -ErrorAction SilentlyContinue) {',
+        '    & winget install --id Tailscale.Tailscale -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null',
+        '  }',
+        '}',
+        'if (-not (Test-Path -LiteralPath $tsExe)) {',
+        '  $msi = Join-Path $env:TEMP "tailscale-setup-latest-amd64.msi"',
+        '  try { Invoke-WebRequest -UseBasicParsing -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi -TimeoutSec 180 } catch {}',
+        '  if (Test-Path -LiteralPath $msi) {',
+        '    Start-Process msiexec.exe -Wait -ArgumentList "/i",("`"" + $msi + "`""),"/qn","/norestart" | Out-Null',
+        '    Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue',
+        '  }',
+        '}',
+        'Start-Service Tailscale -ErrorAction SilentlyContinue'
+    ]);
+    $tsInstallElevatedB64 = slx_utf16le_base64($tsInstallElevatedCmd);
+
+    $tsPrepPs = implode("\r\n", [
+        '$ErrorActionPreference = "Continue"',
+        '$ProgressPreference = "SilentlyContinue"',
+        "\$d = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{$psPayload}')) | ConvertFrom-Json",
+        '$tsExe = "C:\\Program Files\\Tailscale\\tailscale.exe"',
+        '$ovpnFiles = Get-ChildItem -Path "C:\\Users\\*\\OpenVPN\\config\\*.ovpn" -ErrorAction SilentlyContinue',
+        'foreach ($ov in $ovpnFiles) {',
+        '  try {',
+        '    $txt = Get-Content -LiteralPath $ov.FullName -Raw -Encoding UTF8',
+        '    if ($txt -match "(?m)^windows-driver\\s+wintun\\b") {',
+        '      $bak = $ov.FullName + ".bak-antes-tailscale"',
+        '      if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $ov.FullName -Destination $bak -Force }',
+        '      $newTxt = [regex]::Replace($txt, "(?m)^windows-driver\\s+wintun\\b", "windows-driver tap-windows6")',
+        '      [System.IO.File]::WriteAllText($ov.FullName, $newTxt, [System.Text.UTF8Encoding]::new($false))',
+        '      Write-Host "[OK] Perfil OpenVPN ajustado para conviver com o Tailscale: $($ov.Name)" -ForegroundColor Yellow',
+        '    }',
+        '  } catch {}',
+        '}',
+        'if (-not (Test-Path -LiteralPath $tsExe)) {',
+        '  Write-Host "Instalando Tailscale (confirme o UAC clicando em Sim)..." -ForegroundColor Cyan',
+        '  try {',
+        "    Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{$tsInstallElevatedB64}' | Out-Null",
+        '  } catch {',
+        '    Write-Host "[Erro] Permissao de administrador cancelada." -ForegroundColor Red; exit 1',
+        '  }',
+        '  for ($i = 0; $i -lt 30; $i++) {',
+        '    if (Test-Path -LiteralPath $tsExe) { $svc = Get-Service Tailscale -ErrorAction SilentlyContinue; if ($svc -and $svc.Status -eq "Running") { break } }',
+        '    Start-Sleep -Seconds 2',
+        '  }',
+        '}',
+        'if (-not (Test-Path -LiteralPath $tsExe)) {',
+        '  Write-Host "[Erro] Nao foi possivel instalar o Tailscale. Verifique sua internet." -ForegroundColor Red; exit 1',
+        '}',
+        '$getTsState = { try { $j = (& $tsExe status --json 2>$null) | ConvertFrom-Json; return [string]$j.BackendState } catch { return "" } }',
+        '$st = & $getTsState',
+        'if ($st -ne "Running") {',
+        '  if ($d.ts_auth_key) {',
+        '    Write-Host "Conectando este PC na rede segura ServLynx..." -ForegroundColor Cyan',
+        '    $ak = [string]$d.ts_auth_key',
+        '    $upScript = "& `"$tsExe`" up `"--auth-key=$ak`" --accept-dns=true --unattended --timeout=15s"',
+        '    $upB64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($upScript))',
+        '    Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-EncodedCommand",$upB64 | Out-Null',
+        '  } else {',
+        '    Write-Host "Abrindo login do Tailscale no navegador - conclua o login e aguarde..." -ForegroundColor Yellow',
+        '    Start-Process -FilePath $tsExe -ArgumentList "up","--accept-dns=true" -NoNewWindow | Out-Null',
+        '  }',
+        '  $warnedAuth = $false',
+        '  for ($i = 0; $i -lt 120; $i++) {',
+        '    Start-Sleep -Seconds 5',
+        '    $st = & $getTsState',
+        '    if ($st -eq "Running") { break }',
+        '    if ($st -eq "NeedsMachineAuth" -and -not $warnedAuth) {',
+        '      Write-Host ""',
+        '      Write-Host ">>> AGUARDANDO APROVACAO DO ADMINISTRADOR <<<" -ForegroundColor Yellow',
+        '      Write-Host ("Peca ao administrador para aprovar o PC [" + $env:COMPUTERNAME + "] no painel do Tailscale.") -ForegroundColor Yellow',
+        '      Write-Host "Esta janela continua sozinha assim que for aprovado..." -ForegroundColor Yellow',
+        '      $warnedAuth = $true',
+        '    }',
+        '  }',
+        '}',
+        'if ((& $getTsState) -ne "Running") {',
+        '  Write-Host "[Erro] Tailscale nao conectou a tempo. Verifique a aprovacao do PC e tente novamente." -ForegroundColor Red; exit 1',
+        '}',
+        '$okPort = $false',
+        'for ($i = 0; $i -lt 6; $i++) {',
+        '  try {',
+        '    $tc = New-Object System.Net.Sockets.TcpClient',
+        '    $ar = $tc.BeginConnect([string]$d.ts_host, 445, $null, $null)',
+        '    if ($ar.AsyncWaitHandle.WaitOne(4000, $false) -and $tc.Connected) { $okPort = $true; $tc.Close(); break }',
+        '    $tc.Close()',
+        '  } catch {}',
+        '  Start-Sleep -Seconds 5',
+        '}',
+        'if (-not $okPort) {',
+        '  Write-Host ("[Erro] Servidor " + $d.ts_host + " nao respondeu na porta 445 via Tailscale.") -ForegroundColor Red; exit 2',
+        '}',
+        '$global:LASTEXITCODE = 0',
+        'Write-Host ("[OK] Conexao segura direta com " + $d.ts_host + " pronta!") -ForegroundColor Green'
+    ]);
+    $tsPrepB64 = slx_utf16le_base64($tsPrepPs);
+
     $regKey = 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters';
     $elevatedWebClientCmd = implode("\r\n", [
         '$ErrorActionPreference = "SilentlyContinue"',
@@ -1179,7 +1327,25 @@ if ($route === 'drive_installer') {
             'Write-Host "==============================================================" -ForegroundColor Cyan',
             'Write-Host "  ServLynx Explorer - Instalando Drive ${ltr}: ($($d.label))" -ForegroundColor Cyan',
             'Write-Host "==============================================================" -ForegroundColor Cyan',
-            'if ($d.mode -eq "webdav") {',
+            'if ($d.mode -eq "tailscale") {',
+            $tsPrepPs,
+            '  & net use "${ltr}:" /delete /y 2>$null | Out-Null',
+            '  Get-Process ServLynxLocalDav -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
+            '  $u = [string]$d.nas_user',
+            '  if (-not $u) { $u = Read-Host "Digite seu usuario QNAP" }',
+            '  $okM = $false',
+            '  for ($t = 1; $t -le 3; $t++) {',
+            '    Write-Host ("Digite a senha do usuario [" + $u + "] (mesma do portal ServLynx; nada aparece enquanto digita):") -ForegroundColor Yellow',
+            '    & net use ("\\\\" + $d.ts_host + "\\IPC$") /delete /y 2>$null | Out-Null',
+            '    & net use "${ltr}:" /delete /y 2>$null | Out-Null',
+            '    & cmdkey /delete:$($d.ts_host) 2>$null | Out-Null',
+            '    & cmdkey /add:$($d.ts_host) ("/user:" + $d.ts_host + "\\" + $u) /pass',
+            '    & net use "${ltr}:" "$($d.ts_smb)" /persistent:yes',
+            '    if ($LASTEXITCODE -eq 0) { $okM = $true; break }',
+            '    Write-Host "[Aviso] Senha incorreta ou sem permissao nesta pasta. Tente novamente." -ForegroundColor Red',
+            '  }',
+            '  if (-not $okM) { exit 1 }',
+            '} elseif ($d.mode -eq "webdav") {',
             '  $svc = Get-Service WebClient -ErrorAction SilentlyContinue',
             '  $regP = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" -ErrorAction SilentlyContinue',
             '  $needUac = (-not $svc) -or ($svc.Status -ne "Running") -or (-not $regP.ServiceDll) -or ([uint32]$regP.FileSizeLimitInBytes -ne 4294967295) -or ([int]$regP.SendReceiveTimeoutInSec -lt 300) -or ([int]$regP.InternetServerTimeoutInSec -lt 300) -or ([int]$regP.ServerNotFoundCacheLifeTimeInSec -gt 10)',
@@ -1246,7 +1412,44 @@ if ($route === 'drive_installer') {
         "net use {$letter}: /delete /y >nul 2>&1"
     ];
 
-    if ($mode === 'smb') {
+    if ($mode === 'tailscale') {
+        $batLines[] = 'echo Preparando conexao direta segura (Tailscale + SMB3)...';
+        $batLines[] = $slxBatMarkerCmd('TS');
+        $batLines[] = 'if errorlevel 1 (';
+        $batLines[] = '  if /i not "%SLX_NO_PAUSE%"=="1" pause';
+        $batLines[] = '  exit /b 1';
+        $batLines[] = ')';
+        $batLines[] = 'taskkill /IM ServLynxLocalDav.exe /F >nul 2>&1';
+        $batLines[] = "del /q \"%LOCALAPPDATA%\\ServLynxDrive\\local_url_{$letter}.txt\" >nul 2>&1";
+        $batLines[] = 'set "SLX_TRY=0"';
+        if ($nasBat !== '') {
+            $batLines[] = "set \"SLX_U={$nasBat}\"";
+        } else {
+            $batLines[] = 'set "SLX_U="';
+            $batLines[] = 'set /p SLX_U=Digite seu usuario QNAP (ex: Edson, Saulo, Carlos): ';
+        }
+        $batLines[] = 'if "%SLX_U%"=="" (';
+        $batLines[] = '  echo [Erro] Usuario QNAP obrigatorio.';
+        $batLines[] = '  if /i not "%SLX_NO_PAUSE%"=="1" pause';
+        $batLines[] = '  exit /b 1';
+        $batLines[] = ')';
+        $batLines[] = ':TS_MOUNT_LOOP';
+        $batLines[] = 'set /a SLX_TRY+=1';
+        $batLines[] = 'echo.';
+        $batLines[] = "echo Digite a senha do usuario [%SLX_U%] (mesma senha do portal ServLynx - nada aparece enquanto digita) e tecle Enter:";
+        $batLines[] = "net use \\\\{$tsHostBat}\\IPC$ /delete /y >nul 2>&1";
+        $batLines[] = "cmdkey /delete:{$tsHostBat} >nul 2>&1";
+        $batLines[] = "cmdkey /add:{$tsHostBat} /user:{$tsHostBat}\\%SLX_U% /pass";
+        $batLines[] = "net use {$letter}: /delete /y >nul 2>&1";
+        $batLines[] = "net use {$letter}: \"{$tsSmbBat}\" /persistent:yes";
+        $batLines[] = 'if not errorlevel 1 goto MOUNT_OK';
+        $batLines[] = 'echo.';
+        $batLines[] = 'echo [Aviso] Senha incorreta ou usuario sem permissao nesta pasta.';
+        $batLines[] = 'if %SLX_TRY% LSS 3 goto TS_MOUNT_LOOP';
+        $batLines[] = 'echo [Erro] Nao foi possivel conectar apos 3 tentativas.';
+        $batLines[] = 'if /i not "%SLX_NO_PAUSE%"=="1" pause';
+        $batLines[] = 'exit /b 1';
+    } elseif ($mode === 'smb') {
         $batLines[] = "echo Conectando na rede local da empresa - QNAP SMB: {$smbBat}";
         $batLines[] = 'net use \\\\192.168.15.44\\IPC$ /delete /y >nul 2>&1';
         if ($nasBat !== '') {
@@ -1316,21 +1519,28 @@ if ($route === 'drive_installer') {
 
     $batLines[] = ':MOUNT_OK';
     $batLines[] = $slxBatMarkerCmd('PM');
+    $batLines[] = "dir {$letter}:\\ >nul 2>&1";
     $batLines[] = 'echo.';
     $batLines[] = "echo [OK] Drive {$letter}: instalado com sucesso! Agora ele aparece em Este Computador e em Abrir / Salvar como.";
     $batLines[] = "if /i not \"%SLX_NO_OPEN_EXPLORER%\"==\"1\" start \"\" explorer.exe {$letter}:\\";
     $batLines[] = 'if /i not "%SLX_NO_PAUSE%"=="1" pause';
     $batLines[] = 'exit /b 0';
-    $batLines[] = '###SLX_UAC_B64###';
-    $batLines[] = $uacWrapperB64;
-    $batLines[] = '###SLX_END_UAC###';
-    if ($csB64 !== '') {
-        $batLines[] = '###SLX_PREP_B64###';
-        $batLines[] = $psPrepB64;
-        $batLines[] = '###SLX_END_PREP###';
-        $batLines[] = '###SLX_CS_B64###';
-        $batLines[] = $csB64;
-        $batLines[] = '###SLX_END_CS###';
+    if ($mode === 'tailscale') {
+        $batLines[] = '###SLX_TS_B64###';
+        $batLines[] = $tsPrepB64;
+        $batLines[] = '###SLX_END_TS###';
+    } else {
+        $batLines[] = '###SLX_UAC_B64###';
+        $batLines[] = $uacWrapperB64;
+        $batLines[] = '###SLX_END_UAC###';
+        if ($csB64 !== '') {
+            $batLines[] = '###SLX_PREP_B64###';
+            $batLines[] = $psPrepB64;
+            $batLines[] = '###SLX_END_PREP###';
+            $batLines[] = '###SLX_CS_B64###';
+            $batLines[] = $csB64;
+            $batLines[] = '###SLX_END_CS###';
+        }
     }
     $batLines[] = '###SLX_PM_B64###';
     $batLines[] = $psPostMountB64;
@@ -2163,6 +2373,46 @@ function derive_qnap_username(string $explicitNas, string $email, string $name, 
     return $clean;
 }
 
+function build_auto_qnap_share_root_modes(array $userRecord): array {
+    $sharesRes = call_qnap_bridge('list_shares', [], 12);
+    $sharesList = !empty($sharesRes['ok']) ? ($sharesRes['shares'] ?? []) : (read_json_file(STATE_FILE, [])['shares'] ?? []);
+    if (!is_array($sharesList) || count($sharesList) === 0) {
+        return [];
+    }
+    $isAdmin = (($userRecord['role'] ?? 'user') === 'admin');
+    $allowedShares = is_array($userRecord['allowed_shares'] ?? null) ? $userRecord['allowed_shares'] : [];
+    $allAllowed = $isAdmin || in_array('*', $allowedShares, true);
+    $pa = normalize_user_path_access($userRecord['path_access'] ?? []);
+    $perms = is_array($userRecord['permissions'] ?? null) ? $userRecord['permissions'] : [];
+    $canWrite = $isAdmin || !empty($perms['write']);
+    $canRead = $isAdmin || !empty($perms['read']) || $canWrite;
+
+    $map = [];
+    foreach ($sharesList as $sh) {
+        $shName = trim((string)($sh['name'] ?? ''));
+        if ($shName === '') continue;
+        $rootKey = '/' . $shName;
+        if (isset($pa[$rootKey])) {
+            $rootMode = $pa[$rootKey];
+        } elseif ($allAllowed || in_array($shName, $allowedShares, true)) {
+            $rootMode = $canWrite ? 'rw' : ($canRead ? 'ro' : 'none');
+        } else {
+            $rootMode = 'none';
+        }
+        if ($rootMode === 'none') {
+            $prefix = $rootKey . '/';
+            foreach ($pa as $rp => $rm) {
+                if (strpos($rp, $prefix) === 0 && ($rm === 'rw' || $rm === 'ro')) {
+                    $rootMode = 'traverse';
+                    break;
+                }
+            }
+        }
+        $map[$shName] = $rootMode;
+    }
+    return $map;
+}
+
 function build_auto_qnap_share_access(array $userRecord): array {
     $sharesRes = call_qnap_bridge('list_shares', [], 12);
     $sharesList = !empty($sharesRes['ok']) ? ($sharesRes['shares'] ?? []) : (read_json_file(STATE_FILE, [])['shares'] ?? []);
@@ -2181,13 +2431,29 @@ function build_auto_qnap_share_access(array $userRecord): array {
     foreach ($sharesList as $sh) {
         $shName = trim((string)($sh['name'] ?? ''));
         if ($shName === '') continue;
-        if (isset($pa['/' . $shName])) {
-            $map[$shName] = $pa['/' . $shName];
+        $rootKey = '/' . $shName;
+        if (isset($pa[$rootKey])) {
+            $mode = $pa[$rootKey];
         } elseif ($allAllowed || in_array($shName, $allowedShares, true)) {
-            $map[$shName] = $canWrite ? 'rw' : ($canRead ? 'ro' : 'none');
+            $mode = $canWrite ? 'rw' : ($canRead ? 'ro' : 'none');
         } else {
-            $map[$shName] = 'none';
+            $mode = 'none';
         }
+        // Eleva nivel do share no smb.conf se alguma subpasta permitir rw/ro;
+        // o bloqueio/leitura da raiz e das demais subpastas fica nas ACLs POSIX (setfacl).
+        $prefix = $rootKey . '/';
+        foreach ($pa as $rp => $rm) {
+            if (strpos($rp, $prefix) === 0) {
+                if ($rm === 'rw') {
+                    $mode = 'rw';
+                    break;
+                }
+                if ($rm === 'ro' && $mode === 'none') {
+                    $mode = 'ro';
+                }
+            }
+        }
+        $map[$shName] = $mode;
     }
     return $map;
 }
@@ -2276,8 +2542,10 @@ if ($route === 'users') {
                 $qnapAccessResult = call_qnap_bridge('set_qnap_user_access', [
                     'username' => $nasUsername,
                     'share_access' => $shareAccessMap,
+                    'share_root_modes' => build_auto_qnap_share_root_modes($newUser),
+                    'path_access' => $newUser['path_access'] ?? [],
                     'is_admin' => ($role === 'admin')
-                ], 25);
+                ], 45);
             }
         }
 
@@ -2401,8 +2669,10 @@ if ($route === 'users') {
                 $qnapAccessResult = call_qnap_bridge('set_qnap_user_access', [
                     'username' => $nasU,
                     'share_access' => $shareAccessMap,
+                    'share_root_modes' => build_auto_qnap_share_root_modes($updated),
+                    'path_access' => $updated['path_access'] ?? [],
                     'is_admin' => ($updated['role'] === 'admin')
-                ], 25);
+                ], 45);
             }
         }
         json_out([

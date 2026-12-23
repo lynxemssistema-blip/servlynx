@@ -315,7 +315,7 @@ def register_samba_share(name, comment="Pasta criada pelo ServLynx"):
         ]
         for c in cmds:
             run_cmd(c)
-        run_cmd(["/etc/init.d/smb.sh", "reload"])
+        _reload_smb()
 
 
 def handle_mkdir(payload):
@@ -1358,7 +1358,7 @@ def handle_delete_share(payload):
                 out.append(ln)
         with open(conf, "w") as f:
             f.writelines(out)
-    run_cmd(["/etc/init.d/smb.sh", "reload"])
+    _reload_smb()
     if payload.get("delete_data"):
         target = os.path.join(BASE_SHARE_DIR, name)
         if os.path.isdir(target):
@@ -1510,7 +1510,7 @@ def handle_change_qnap_password(payload):
     run_cmd(["passwd", uname], input_data=pw_input)
     smb_bin = "/usr/local/samba/bin/smbpasswd"
     if os.path.exists(smb_bin):
-        run_cmd([smb_bin, "-s", uname], input_data=pw_input)
+        run_cmd([smb_bin, "-a", "-s", uname], input_data=pw_input)
     return {"ok": True}
 
 
@@ -1536,10 +1536,16 @@ def handle_delete_qnap_user(payload):
             v_users, w_list, r_list, inv_list = _apply_token_mode(
                 v_users, w_list, r_list, inv_list, uname, "none", protect_via_invalid=False
             )
-            _save_smb_share_acl(sh_b, v_users, w_list, r_list, inv_list, reload_smb=False)
+            _save_smb_share_acl(sh_b, v_users, w_list, r_list, inv_list, reload_smb=False, sync_users=[])
             cleaned_acl = True
+        try:
+            sh_dir = os.path.join(BASE_SHARE_DIR, sh_b)
+            if os.path.isdir(sh_dir) and os.path.exists("/usr/bin/setfacl"):
+                run_cmd(["/usr/bin/setfacl", "-R", "-x", "u:%s,d:u:%s" % (uname, uname), sh_dir])
+        except Exception:
+            pass
     if cleaned_acl:
-        run_cmd(["/etc/init.d/smb.sh", "reload"])
+        _reload_smb()
     return {"ok": True}
 
 
@@ -1580,7 +1586,18 @@ def _remove_token(lst, tok):
     return [x for x in lst if x != tok]
 
 
-def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_users, comment=None, reload_smb=True):
+def _reload_smb():
+    """Recarrega smb.conf no QTS sem derrubar conexoes SMB ativas."""
+    smbctl = "/usr/local/samba/bin/smbcontrol"
+    if os.path.exists(smbctl):
+        rc, _, _ = run_cmd([smbctl, "smbd", "reload-config"])
+        if rc == 0:
+            return True
+    rc, _, _ = run_cmd(["/usr/bin/killall", "-HUP", "smbd"])
+    return rc == 0
+
+
+def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_users, comment=None, reload_smb=True, sync_users=None):
     name_b = b_str(share_name).strip()
     if not name_b or not os.path.exists("/sbin/setcfg"):
         return False, "setcfg indisponivel ou pasta invalida"
@@ -1605,6 +1622,7 @@ def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_
     cmds = [
         ["/sbin/setcfg", name_b, "writable", "yes", "-f", conf],
         ["/sbin/setcfg", name_b, "public", "no", "-f", conf],
+        ["/sbin/setcfg", name_b, "hide unreadable", "yes", "-f", conf],
         ["/sbin/setcfg", name_b, "valid users", _format_smb_tokens(valid_users), "-f", conf],
         ["/sbin/setcfg", name_b, "write list", _format_smb_tokens(write_list), "-f", conf],
         ["/sbin/setcfg", name_b, "read list", _format_smb_tokens(read_list), "-f", conf],
@@ -1615,40 +1633,167 @@ def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_
 
     for c in cmds:
         run_cmd(c)
-    _sync_share_posix_acl(target_dir, write_list, read_list)
+    _sync_share_posix_acl(target_dir, write_list, read_list, only_users=sync_users)
     if reload_smb:
-        run_cmd(["/etc/init.d/smb.sh", "reload"])
+        _reload_smb()
     return True, None
 
 
-def _sync_share_posix_acl(target_dir, write_list, read_list):
+def _sync_share_posix_acl(target_dir, write_list, read_list, only_users=None):
     """Alinha as ACLs POSIX da pasta com as permissoes SMB do compartilhamento.
 
     O Samba do QNAP (vfs acl_xattr) usa estas ACLs para montar a ACL do Windows.
     Sem elas, pastas criadas pelo agente (rodando como admin) ficam acessiveis
     apenas ao admin via SMB, mesmo com o usuario em 'valid users'.
+    Quando only_users e informado, altera apenas os usuarios listados para nao
+    sobrescrever ACLs personalizadas de subpastas de outros usuarios.
     """
     if not os.path.isdir(target_dir) or not os.path.exists("/usr/bin/setfacl"):
         return
+    filter_set = None
+    if only_users is not None:
+        filter_set = set(b_str(x).strip().strip('"').lower() for x in only_users if x)
+        if not filter_set:
+            return
     skip = {"root", "admin", "guest", "everyone"}
     specs = []
     for tok in write_list:
         u = b_str(tok).strip().strip('"')
         if u and not u.startswith("@") and u.lower() not in skip:
-            specs.append("u:%s:rwx" % u)
-            specs.append("d:u:%s:rwx" % u)
+            if filter_set is None or u.lower() in filter_set:
+                specs.append("u:%s:rwx" % u)
+                specs.append("d:u:%s:rwx" % u)
     write_names = set(b_str(t).strip().strip('"') for t in write_list)
     for tok in read_list:
         u = b_str(tok).strip().strip('"')
         if u and u not in write_names and not u.startswith("@") and u.lower() not in skip:
-            specs.append("u:%s:r-x" % u)
-            specs.append("d:u:%s:r-x" % u)
+            if filter_set is None or u.lower() in filter_set:
+                specs.append("u:%s:r-x" % u)
+                specs.append("d:u:%s:r-x" % u)
     if not specs:
         return
     try:
         run_cmd(["/usr/bin/setfacl", "-R", "-m", ",".join(specs), target_dir])
     except Exception as exc:
         log("setfacl falhou em %s: %s" % (target_dir, exc))
+
+
+def _sync_user_path_acls(uname, share_root_modes, path_access):
+    """Sincroniza ACLs POSIX granulares (rw/ro/none/traverse) de pastas e subpastas."""
+    if not uname or uname.lower() in ("root", "admin", "guest", "everyone"):
+        return False
+    if not os.path.exists("/usr/bin/setfacl"):
+        return False
+
+    grouped = {}
+    if isinstance(path_access, dict):
+        for raw_p, raw_m in path_access.items():
+            mode = str(raw_m or "").strip().lower()
+            if mode not in ("rw", "ro", "none"):
+                continue
+            parts = [p for p in u_str(raw_p).replace("\\", "/").split("/") if p and p != "."]
+            if len(parts) < 2:
+                continue
+            sh = b_str(parts[0])
+            rel_norm = "/" + "/".join(parts)
+            grouped.setdefault(sh, []).append((rel_norm, mode))
+
+    all_shares = set()
+    if isinstance(share_root_modes, dict):
+        for k in share_root_modes.keys():
+            all_shares.add(b_str(k).strip())
+    for k in grouped.keys():
+        all_shares.add(k)
+
+    perm_map = {"rw": "rwx", "ro": "r-x", "none": "---"}
+    changed = False
+    for sh in sorted(all_shares):
+        if not sh or "/" in sh or ".." in sh:
+            continue
+        sh_dir = os.path.join(BASE_SHARE_DIR, sh)
+        if not os.path.isdir(sh_dir):
+            continue
+        rmode = str((share_root_modes or {}).get(u_str(sh), (share_root_modes or {}).get(sh, ""))).strip().lower()
+        rules = grouped.get(sh, [])
+        rules.sort(key=lambda pair: (pair[0].count("/"), len(pair[0])))
+        has_allowed_sub = any(m in ("rw", "ro") for _, m in rules)
+
+        if rmode == "none" and not has_allowed_sub:
+            try:
+                run_cmd(["/usr/bin/setfacl", "-R", "-x", "u:%s,d:u:%s" % (uname, uname), sh_dir])
+                changed = True
+            except Exception as exc:
+                log("setfacl -x falhou em %s para %s: %s" % (sh_dir, uname, exc))
+            continue
+
+        if rmode == "rw":
+            base_perm = "rwx"
+        elif rmode == "ro":
+            base_perm = "r-x"
+        elif rmode in ("traverse", "none"):
+            base_perm = "---"
+        else:
+            base_perm = None
+
+        if base_perm is not None:
+            try:
+                run_cmd(["/usr/bin/setfacl", "-R", "-m", "u:%s:%s,d:u:%s:%s" % (uname, base_perm, uname, base_perm), sh_dir])
+                changed = True
+            except Exception as exc:
+                log("setfacl base falhou em %s para %s: %s" % (sh_dir, uname, exc))
+
+        rule_map = {}
+        for rel_norm, mode in rules:
+            rule_map[rel_norm] = mode
+            try:
+                full_target, _ = safe_join(rel_norm)
+            except Exception:
+                continue
+            if not os.path.exists(full_target):
+                continue
+            p = perm_map[mode]
+            try:
+                if os.path.isdir(full_target):
+                    run_cmd(["/usr/bin/setfacl", "-R", "-m", "u:%s:%s,d:u:%s:%s" % (uname, p, uname, p), full_target])
+                else:
+                    run_cmd(["/usr/bin/setfacl", "-m", "u:%s:%s" % (uname, p), full_target])
+                changed = True
+            except Exception as exc:
+                log("setfacl subpasta falhou em %s para %s: %s" % (full_target, uname, exc))
+
+        # Garante travessia (--x) nao recursiva nos ancestrais bloqueados quando ha subpasta liberada
+        share_root_norm = "/" + u_str(sh)
+        traversed = set()
+        for rel_norm, mode in rules:
+            if mode not in ("rw", "ro"):
+                continue
+            segs = [s for s in rel_norm.split("/") if s]
+            for i in range(1, len(segs)):
+                anc_norm = "/" + "/".join(segs[:i])
+                if anc_norm in traversed:
+                    continue
+                if anc_norm == share_root_norm:
+                    anc_mode = rmode if rmode else ""
+                else:
+                    anc_mode = ""
+                    best_len = -1
+                    for rp, rm in rule_map.items():
+                        if anc_norm == rp or anc_norm.startswith(rp + "/"):
+                            if len(rp) > best_len:
+                                best_len = len(rp)
+                                anc_mode = rm
+                    if anc_mode == "":
+                        anc_mode = rmode
+                if anc_mode in ("traverse", "none"):
+                    try:
+                        anc_dir, _ = safe_join(anc_norm)
+                        if os.path.isdir(anc_dir):
+                            run_cmd(["/usr/bin/setfacl", "-m", "u:%s:--x" % uname, anc_dir])
+                            traversed.add(anc_norm)
+                            changed = True
+                    except Exception as exc:
+                        log("setfacl traverse falhou em %s para %s: %s" % (anc_norm, uname, exc))
+    return changed
 
 
 def _apply_token_mode(valid_users, write_list, read_list, invalid_users, token, mode, protect_via_invalid=False):
@@ -1739,14 +1884,18 @@ def handle_set_qnap_user_access(payload):
         v_users, w_list, r_list, inv_list = _apply_token_mode(
             v_users, w_list, r_list, inv_list, uname, mode, protect_via_invalid=has_group_grant
         )
-        ok, err = _save_smb_share_acl(sh_b, v_users, w_list, r_list, inv_list, reload_smb=False)
+        ok, err = _save_smb_share_acl(sh_b, v_users, w_list, r_list, inv_list, reload_smb=False, sync_users=[uname])
         if not ok:
             return {"ok": False, "error": err or "Falha ao atualizar ACL"}
         updated_count += 1
 
-    if updated_count > 0:
-        run_cmd(["/etc/init.d/smb.sh", "reload"])
-    return {"ok": True, "username": uname, "updated_shares": updated_count}
+    acl_synced = False
+    if not user_is_admin and (payload.get("path_access") is not None or payload.get("share_root_modes") is not None):
+        acl_synced = _sync_user_path_acls(uname, payload.get("share_root_modes") or {}, payload.get("path_access") or {})
+
+    if updated_count > 0 or acl_synced:
+        _reload_smb()
+    return {"ok": True, "username": uname, "updated_shares": updated_count, "path_acls_synced": acl_synced}
 
 
 def handle_set_share_access(payload):
@@ -1762,14 +1911,17 @@ def handle_set_share_access(payload):
     inv_list = list(info.get("invalid_users") or [])
 
     ev_access = payload.get("everyone_access")
+    ev_changed = False
     if ev_access in ("rw", "ro", "none"):
         v_users, w_list, r_list, inv_list = _apply_token_mode(
             v_users, w_list, r_list, inv_list, "@everyone", ev_access, protect_via_invalid=False
         )
+        ev_changed = True
 
     qnap_access = payload.get("qnap_access") or {}
     groups = _read_qnap_groups()
     admin_members = set(groups.get("administrators", []))
+    changed_users = []
 
     if isinstance(qnap_access, dict):
         for raw_u, raw_mode in qnap_access.items():
@@ -1783,9 +1935,11 @@ def handle_set_share_access(payload):
             v_users, w_list, r_list, inv_list = _apply_token_mode(
                 v_users, w_list, r_list, inv_list, uname, mode, protect_via_invalid=has_group_grant
             )
+            changed_users.append(uname)
 
     comment = payload.get("comment")
-    ok, err = _save_smb_share_acl(sh_name, v_users, w_list, r_list, inv_list, comment=comment, reload_smb=True)
+    sync_target = None if ev_changed else changed_users
+    ok, err = _save_smb_share_acl(sh_name, v_users, w_list, r_list, inv_list, comment=comment, reload_smb=True, sync_users=sync_target)
     if not ok:
         return {"ok": False, "error": err or "Falha ao atualizar permissao da pasta"}
     return {
