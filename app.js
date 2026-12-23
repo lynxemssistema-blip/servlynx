@@ -3695,7 +3695,10 @@
           targetPath = '/' + String(allowed[0]).replace(/^\/+/, '');
         } else {
           const okKey = Object.keys(pa).find((k) => pa[k] === 'rw' || pa[k] === 'ro');
-          if (okKey) targetPath = okKey;
+          if (okKey) {
+            const seg0 = String(okKey).replace(/^\/+/, '').split('/')[0];
+            if (seg0) targetPath = '/' + seg0;
+          }
         }
       }
     }

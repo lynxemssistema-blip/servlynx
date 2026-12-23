@@ -1761,7 +1761,8 @@ def _sync_user_path_acls(uname, share_root_modes, path_access):
             except Exception as exc:
                 log("setfacl subpasta falhou em %s para %s: %s" % (full_target, uname, exc))
 
-        # Garante travessia (--x) nao recursiva nos ancestrais bloqueados quando ha subpasta liberada
+        # Garante listagem somente-leitura (r-x) nao recursiva nos ancestrais bloqueados
+        # quando ha subpasta liberada (mantem default:--- e oculta irmas via hide unreadable = yes)
         share_root_norm = "/" + u_str(sh)
         traversed = set()
         for rel_norm, mode in rules:
@@ -1788,7 +1789,7 @@ def _sync_user_path_acls(uname, share_root_modes, path_access):
                     try:
                         anc_dir, _ = safe_join(anc_norm)
                         if os.path.isdir(anc_dir):
-                            run_cmd(["/usr/bin/setfacl", "-m", "u:%s:--x" % uname, anc_dir])
+                            run_cmd(["/usr/bin/setfacl", "-m", "u:%s:r-x" % uname, anc_dir])
                             traversed.add(anc_norm)
                             changed = True
                     except Exception as exc:
