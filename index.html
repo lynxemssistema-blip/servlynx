@@ -12,8 +12,8 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="lynx-mark.png" type="image/png" />
   <link rel="apple-touch-icon" href="lynx-mark.png" />
-  <link rel="stylesheet" href="styles.css?v=1.0.24" />
-  <link rel="stylesheet" href="landing.css?v=1.0.24" />
+  <link rel="stylesheet" href="styles.css?v=1.0.25" />
+  <link rel="stylesheet" href="landing.css?v=1.0.25" />
 </head>
 <body>
   <!-- ==================== LANDING PAGE OFICIAL SERVLYNX (PADRÃO LYNX EMS) ==================== -->
@@ -644,6 +644,9 @@
           <button class="side-item" id="btnSideMyAccount" type="button">
             <span class="side-ico">🔐</span><span>Alterar Login e Senha</span>
           </button>
+          <button class="side-item" id="btnSideCheckUpdate" type="button">
+            <span class="side-ico">🔄</span><span>Atualizar App (v1.0.25)</span>
+          </button>
         </div>
       </aside>
 
@@ -879,19 +882,16 @@
     <!-- Barra de Navegação Inferior Mobile -->
     <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="Navegação Mobile">
       <button class="mb-nav-btn active" id="mbNavHome" type="button">
-        <span class="mb-ico">💿</span><span>Disco</span>
+        <span class="mb-ico">🏠</span><span>Início</span>
       </button>
-      <button class="mb-nav-btn" id="mbNavConnect" type="button">
-        <span class="mb-ico">🔌</span><span>Conectar</span>
+      <button class="mb-nav-btn" id="mbNavPrivate" type="button">
+        <span class="mb-ico">🔒</span><span>Privada</span>
       </button>
       <button class="mb-nav-btn mb-nav-upload" id="mbNavUpload" type="button">
         <span class="mb-ico">⬆️</span><span>Enviar</span>
       </button>
       <button class="mb-nav-btn" id="mbNavView" type="button">
-        <span class="mb-ico" id="mbNavViewIco">⊞</span><span id="mbNavViewLbl">Grade</span>
-      </button>
-      <button class="mb-nav-btn admin-only hidden" id="mbNavAdmin" type="button">
-        <span class="mb-ico">🛡️</span><span>Admin</span>
+        <span class="mb-ico" id="mbNavViewIco">☰</span><span id="mbNavViewLbl">Lista</span>
       </button>
       <button class="mb-nav-btn" id="mbNavMenu" type="button">
         <span class="mb-ico">☰</span><span>Menu</span>
@@ -951,6 +951,6 @@
   <!-- ==================== TOASTS ==================== -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="app.js?v=1.0.24"></script>
+  <script src="app.js?v=1.0.25"></script>
 </body>
 </html>

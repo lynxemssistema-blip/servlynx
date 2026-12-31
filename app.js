@@ -20,7 +20,7 @@
     selectedPaths: new Set(),
     lastSelectedIdx: -1,
     clipboard: { mode: null, items: [] }, // mode: 'copy' | 'cut'
-    viewMode: localStorage.getItem('servlynx_view') || 'details',
+    viewMode: localStorage.getItem('servlynx_view') || (window.innerWidth <= 860 ? 'grid' : 'details'),
     sortKey: 'name',
     sortAsc: true,
     showHidden: false,
@@ -37,8 +37,103 @@
     lightbox: { list: [], index: -1, zoomed: false }
   };
 
+  const APP_VERSION = '1.0.25';
+  const APP_RELEASE_NOTES = {
+    version: APP_VERSION,
+    headline: 'Bem-vindo! Houve atualizações e há novidades no ServLynx.',
+    subtitle: 'Preparamos melhorias importantes para deixar o uso no celular e no computador ainda mais rápido, simples e visual.',
+    items: [
+      { ico: '🖼️', title: 'Miniaturas reais de Fotos e PDFs', desc: 'Veja a prévia das suas imagens e da primeira página dos PDFs tanto na Grade quanto na Lista.' },
+      { ico: '📄', title: 'Novo leitor de PDF no celular', desc: 'Abra PDFs com navegação entre páginas, toque para dar zoom, opção de abrir no app nativo ou baixar.' },
+      { ico: '🎵', title: 'Fotos, imagens, vídeos e músicas com 1 toque', desc: 'Visualize e reproduza seus arquivos de mídia direto no app (inclusive na Pasta Particular), sem precisar baixar.' },
+      { ico: '📤', title: 'Envio de pastas mais estável', desc: 'Pré-processamento em tempo real, filtro de arquivos ocultos do sistema e novas tentativas automáticas em falhas.' },
+      { ico: '✨', title: 'Visual Lynx EMS e atualização automática', desc: 'Barra inferior do celular simplificada e verificação automática de novas versões ao abrir o aplicativo.' }
+    ]
+  };
+  let swRegRef = null;
+  let swReloadPending = false;
+
+  function markWhatsNewSeen() {
+    try { localStorage.setItem('servlynx_seen_version', APP_VERSION); } catch {}
+  }
+
+  function maybeShowWhatsNewModal(force = false) {
+    let seen = '';
+    try { seen = localStorage.getItem('servlynx_seen_version') || ''; } catch {}
+    if (!force && seen === APP_VERSION) return;
+    const backdrop = $('modalBackdrop');
+    if (!force && backdrop && !backdrop.classList.contains('hidden')) return;
+    const notes = APP_RELEASE_NOTES;
+    const itemsHtml = notes.items.map((it) => `
+      <div class="whats-new-item">
+        <div class="whats-new-ico">${it.ico}</div>
+        <div class="whats-new-text">
+          <strong>${escapeHtml(it.title)}</strong>
+          <span>${escapeHtml(it.desc)}</span>
+        </div>
+      </div>
+    `).join('');
+    showModal('✨ Bem-vindo! Há novidades', `
+      <div class="whats-new-wrap">
+        <div class="whats-new-badge">Versão ${escapeHtml(notes.version)} • Atualizado</div>
+        <h3 class="whats-new-headline">${escapeHtml(notes.headline)}</h3>
+        <p class="whats-new-sub">${escapeHtml(notes.subtitle)}</p>
+        <div class="whats-new-list">${itemsHtml}</div>
+        <p class="whats-new-foot">Dica: no celular, o app instalado atualiza sozinho ao abrir ou voltar para a tela. Se quiser forçar a busca, use <strong>“Atualizar App”</strong> no menu lateral.</p>
+      </div>
+    `, [
+      {
+        text: 'Entendi, continuar →',
+        cls: 'btn-primary',
+        onClick: () => { markWhatsNewSeen(); closeModal(); }
+      }
+    ]);
+    $('modalDialog')?.classList.add('whats-new-open');
+  }
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('sw.js?v=' + APP_VERSION).then((reg) => {
+      swRegRef = reg;
+      reg.update().catch(() => {});
+      setInterval(() => { reg.update().catch(() => {}); }, 600000);
+      reg.addEventListener('updatefound', () => {
+        const nw = reg.installing;
+        if (!nw) return;
+        nw.addEventListener('statechange', () => {
+          if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+            nw.postMessage('SKIP_WAITING');
+          }
+        });
+      });
+    }).catch(() => {});
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || swReloadPending) return;
+      if (uploadInProgress) {
+        toast('Nova versão disponível! Recarregue após terminar o envio.', 'info');
+        return;
+      }
+      swReloadPending = true;
+      toast('✨ ServLynx atualizado para v' + APP_VERSION + '!', 'ok');
+      setTimeout(() => window.location.reload(), 650);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && swRegRef) {
+        swRegRef.update().catch(() => {});
+      }
+    });
+  }
+
+  async function checkAppUpdateManual() {
+    toast('Verificando atualizações do ServLynx...', 'info');
+    try {
+      if (swRegRef) await swRegRef.update();
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+    } catch {}
+    toast('Recarregando versão mais recente...', 'ok');
+    setTimeout(() => window.location.reload(), 400);
   }
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
@@ -295,6 +390,66 @@
     return `${API_URL}?route=download&${inline ? 'inline=1&' : ''}path=${encodeURIComponent(path)}&token=${encodeURIComponent(state.token)}`;
   }
 
+  function thumbUrl(path, w = 320) {
+    return `${API_URL}?route=thumb&path=${encodeURIComponent(path)}&w=${w}&token=${encodeURIComponent(state.token)}`;
+  }
+
+  function hasVisualThumb(item) {
+    if (!item || item.is_dir) return false;
+    const ext = (item.ext || '').toLowerCase();
+    return isImageExt(ext) || ext === 'pdf';
+  }
+
+  const thumbQueue = [];
+  let thumbActive = 0;
+  const THUMB_MAX_CONCURRENT = 3;
+  function pumpThumbQueue() {
+    while (thumbActive < THUMB_MAX_CONCURRENT && thumbQueue.length > 0) {
+      const job = thumbQueue.shift();
+      if (!job || !job.img || !job.img.isConnected) continue;
+      thumbActive++;
+      const img = job.img;
+      const done = () => { thumbActive = Math.max(0, thumbActive - 1); pumpThumbQueue(); };
+      img.addEventListener('load', () => {
+        img.parentElement?.classList.remove('thumb-skeleton');
+        done();
+      }, { once: true });
+      img.addEventListener('error', () => {
+        img.parentElement?.classList.remove('thumb-skeleton');
+        if (typeof job.onFail === 'function') job.onFail();
+        done();
+      }, { once: true });
+      img.src = job.url;
+    }
+  }
+
+  const thumbObserver = ('IntersectionObserver' in window)
+    ? new IntersectionObserver((entries) => {
+      entries.forEach((en) => {
+        if (!en.isIntersecting) return;
+        const img = en.target;
+        thumbObserver.unobserve(img);
+        const url = img.dataset.thumbSrc;
+        if (!url) return;
+        delete img.dataset.thumbSrc;
+        thumbQueue.push({ img, url, onFail: img.__onThumbFail });
+        pumpThumbQueue();
+      });
+    }, { rootMargin: '180px' })
+    : null;
+
+  function observeThumbImg(img, url, onFail) {
+    if (!img) return;
+    img.__onThumbFail = onFail;
+    if (thumbObserver) {
+      img.dataset.thumbSrc = url;
+      thumbObserver.observe(img);
+    } else {
+      thumbQueue.push({ img, url, onFail });
+      pumpThumbQueue();
+    }
+  }
+
   function isTouchCompactMode() {
     return window.innerWidth <= 860 || window.matchMedia('(pointer: coarse)').matches;
   }
@@ -507,6 +662,9 @@
     });
     navigateTo(opts.openAfterPath || '/', false);
     refreshStatusLoop();
+    if (!opts.skipWhatsNew) {
+      setTimeout(() => maybeShowWhatsNewModal(false), 650);
+    }
   }
 
   function openPublicMobileInstallModal() {
@@ -725,7 +883,7 @@
         state.userContactEmail = email;
         localStorage.setItem('servlynx_token', res.token);
         closeModal();
-        enterApp(res.user, res.bridge_online, { openAfterPath: res.folder?.path || '/' });
+        enterApp(res.user, res.bridge_online, { openAfterPath: res.folder?.path || '/', skipWhatsNew: true });
         setTimeout(() => {
           showModal('✅ Sua Pasta Particular está Pronta!', `
             <div class="cred-ok-box">
@@ -1562,11 +1720,16 @@
         const subMob = item.is_dir
           ? (item.is_share ? 'Pasta Compartilhada' : 'Pasta')
           : `${formatBytes(item.size)} • ${formatDate(item.mtime)}`;
+        const canThumb = hasVisualThumb(item);
+        const isPdf = !item.is_dir && (item.ext || '').toLowerCase() === 'pdf';
+        const rowIconHtml = canThumb
+          ? `<img class="file-row-thumb ${isPdf ? 'is-pdf' : ''} thumb-skeleton" alt="${escapeHtml(item.name)}" />`
+          : `<span class="file-ico">${meta.ico}</span>`;
         tr.innerHTML = `
           <td>
             <div class="file-name-cell">
               <button type="button" class="item-check" title="Selecionar">✓</button>
-              <span class="file-ico">${meta.ico}</span>
+              ${rowIconHtml}
               <div class="file-name-wrap">
                 <span class="file-name-text" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}${accBadge}</span>
                 <span class="file-sub-mobile">${escapeHtml(subMob)}</span>
@@ -1578,6 +1741,12 @@
           <td class="col-size">${item.is_dir ? '' : formatBytes(item.size)}</td>
           <td class="col-actions"><button type="button" class="item-more" title="Opções">⋮</button></td>
         `;
+        if (canThumb) {
+          const rImg = tr.querySelector('.file-row-thumb');
+          observeThumbImg(rImg, thumbUrl(item.path, 120), () => {
+            if (rImg && rImg.parentElement) rImg.outerHTML = `<span class="file-ico">${meta.ico}</span>`;
+          });
+        }
         attachItemEvents(tr, item, idx, items);
         tbody.appendChild(tr);
       });
@@ -1590,10 +1759,12 @@
         const card = document.createElement('div');
         card.className = 'file-card' + (state.selectedPaths.has(item.path) ? ' selected' : '');
         card.dataset.path = item.path;
-        const isImg = !item.is_dir && isImageExt(item.ext);
-        const visualHtml = isImg
-          ? `<div class="file-card-thumb-wrap"><img class="file-card-thumb" loading="lazy" src="${mediaUrl(item.path, true)}" alt="${escapeHtml(item.name)}" /></div>`
-          : `<div class="file-card-ico">${meta.ico}</div>`;
+        const canThumb = hasVisualThumb(item);
+        const isPdf = !item.is_dir && (item.ext || '').toLowerCase() === 'pdf';
+        const isAud = !item.is_dir && isAudioExt(item.ext);
+        const visualHtml = canThumb
+          ? `<div class="file-card-thumb-wrap thumb-skeleton"><img class="file-card-thumb ${isPdf ? 'is-pdf' : ''}" alt="${escapeHtml(item.name)}" />${isPdf ? '<span class="pdf-thumb-pill">PDF</span>' : ''}</div>`
+          : `<div class="file-card-ico" style="position:relative">${meta.ico}${isAud ? '<span class="audio-play-pill">▶ Tocar</span>' : ''}</div>`;
         const accBadge = item.is_private
           ? (item.private_locked
             ? ' <span class="file-access-badge private">🔒 Privada</span>'
@@ -1610,12 +1781,12 @@
           <div class="file-card-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}${accBadge}</div>
           <div class="file-card-sub">${item.is_dir ? 'Pasta' : formatBytes(item.size)}</div>
         `;
-        if (isImg) {
+        if (canThumb) {
           const img = card.querySelector('.file-card-thumb');
-          img?.addEventListener('error', () => {
+          observeThumbImg(img, thumbUrl(item.path, 320), () => {
             const wrap = card.querySelector('.file-card-thumb-wrap');
             if (wrap) wrap.outerHTML = `<div class="file-card-ico">${meta.ico}</div>`;
-          }, { once: true });
+          });
         }
         attachItemEvents(card, item, idx, items);
         grid.appendChild(card);
@@ -1970,6 +2141,65 @@
     });
   }
 
+  async function openMobilePdfViewer(item) {
+    let curPage = 1;
+    let totalPages = 1;
+    let zoomed = false;
+    const rawPdfUrl = mediaUrl(item.path, true);
+    const pageUrl = (p) => `${API_URL}?route=pdf_page&path=${encodeURIComponent(item.path)}&page=${p}&token=${encodeURIComponent(state.token)}`;
+
+    showModal(`📄 ${item.name}`, `
+      <div class="pdf-mobile-stage" id="pdfMobStage">
+        <img id="pdfMobImg" class="pdf-mobile-img" src="${pageUrl(1)}" alt="${escapeHtml(item.name)}" />
+      </div>
+      <div class="pdf-mobile-bar">
+        <div class="pdf-mobile-pager">
+          <button type="button" class="btn-sm" id="btnPdfPrev" disabled>◀</button>
+          <span id="pdfPageInfo">Página 1 / ...</span>
+          <button type="button" class="btn-sm" id="btnPdfNext" disabled>▶</button>
+        </div>
+        <button type="button" class="btn-sm" id="btnPdfZoom">🔍 Zoom</button>
+      </div>
+    `, [
+      { text: '↗ Abrir Nativo', cls: 'btn-secondary', onClick: () => window.open(rawPdfUrl, '_blank', 'noopener') },
+      { text: '⬇️ Baixar', cls: 'btn-secondary', onClick: () => downloadItem(item) },
+      { text: 'Fechar', cls: 'btn-primary', onClick: closeModal }
+    ], true);
+
+    const renderPage = () => {
+      const img = $('pdfMobImg');
+      if (img) img.src = pageUrl(curPage);
+      if ($('pdfPageInfo')) $('pdfPageInfo').textContent = `Página ${curPage} / ${totalPages}`;
+      if ($('btnPdfPrev')) $('btnPdfPrev').disabled = curPage <= 1;
+      if ($('btnPdfNext')) $('btnPdfNext').disabled = curPage >= totalPages;
+    };
+    const toggleZoom = () => {
+      zoomed = !zoomed;
+      $('pdfMobImg')?.classList.toggle('zoomed', zoomed);
+      if ($('btnPdfZoom')) $('btnPdfZoom').textContent = zoomed ? '🔍 Ajustar' : '🔍 Zoom';
+    };
+    if ($('pdfMobImg')) {
+      $('pdfMobImg').onclick = toggleZoom;
+      $('pdfMobImg').onerror = () => {
+        const stg = $('pdfMobStage');
+        if (stg) stg.innerHTML = `<div style="color:#fff;padding:24px;text-align:center">Pré-visualização indisponível para este PDF.<br><button class="btn-primary" style="margin-top:12px" id="pdfErrOpen">Abrir PDF Nativo</button></div>`;
+        $('pdfErrOpen')?.addEventListener('click', () => window.open(rawPdfUrl, '_blank', 'noopener'));
+      };
+    }
+    if ($('btnPdfZoom')) $('btnPdfZoom').onclick = toggleZoom;
+    if ($('btnPdfPrev')) $('btnPdfPrev').onclick = () => { if (curPage > 1) { curPage--; zoomed = false; $('pdfMobImg')?.classList.remove('zoomed'); renderPage(); } };
+    if ($('btnPdfNext')) $('btnPdfNext').onclick = () => { if (curPage < totalPages) { curPage++; zoomed = false; $('pdfMobImg')?.classList.remove('zoomed'); renderPage(); } };
+
+    try {
+      const info = await apiFetch('pdf_info', { query: `path=${encodeURIComponent(item.path)}` });
+      totalPages = Math.max(1, Number(info.pages || 1));
+      renderPage();
+    } catch {
+      totalPages = 1;
+      renderPage();
+    }
+  }
+
   async function openItem(item) {
     if (item.is_dir) {
       if (item.is_private && item.private_locked) {
@@ -1993,10 +2223,15 @@
       return;
     }
     if (ext === 'pdf') {
+      if (isTouchCompactMode()) {
+        openMobilePdfViewer(item);
+        return;
+      }
       const src = mediaUrl(item.path, true);
       showModal(item.name, `
         <iframe src="${src}" style="width:100%;height:70vh;border:1px solid var(--border);border-radius:6px"></iframe>
       `, [
+        { text: '↗ Nova Aba', cls: 'btn-secondary', onClick: () => window.open(src, '_blank', 'noopener') },
         { text: '⬇️ Baixar PDF', cls: 'btn-secondary', onClick: () => downloadItem(item) },
         { text: 'Fechar', cls: 'btn-primary', onClick: closeModal }
       ], true);
@@ -6240,11 +6475,17 @@
       btn.onclick = b.onClick;
       footer.appendChild(btn);
     });
+    $('modalDialog').classList.remove('whats-new-open');
     $('modalDialog').classList.toggle('modal-lg', !!large);
     $('modalBackdrop').classList.remove('hidden');
   }
 
   function closeModal() {
+    const dlg = $('modalDialog');
+    if (dlg && dlg.classList.contains('whats-new-open')) {
+      dlg.classList.remove('whats-new-open');
+      markWhatsNewSeen();
+    }
     const vid = $('modalVideoPlayer');
     if (vid) { try { vid.pause(); vid.src = ''; } catch {} }
     $('modalBackdrop').classList.add('hidden');
@@ -6380,6 +6621,12 @@
       toggleSidebar(false);
       openMyAccountModal();
     };
+    if ($('btnSideCheckUpdate')) {
+      $('btnSideCheckUpdate').onclick = () => {
+        toggleSidebar(false);
+        checkAppUpdateManual();
+      };
+    }
 
     // Botões Conectar ao QNAP & Instalar/Drive
     $('btnConnectQnap').onclick = openConnectQnapModal;
@@ -6599,7 +6846,8 @@
 
     // Mobile Bottom Navigation Bar
     $('mbNavHome').onclick = () => navigateTo('/');
-    $('mbNavConnect').onclick = openConnectQnapModal;
+    if ($('mbNavConnect')) $('mbNavConnect').onclick = openConnectQnapModal;
+    if ($('mbNavPrivate')) $('mbNavPrivate').onclick = () => openPrivateFolderEntry();
     $('mbNavUpload').onclick = () => openUploadModal();
     $('mbNavView').onclick = () => {
       state.viewMode = state.viewMode === 'grid' ? 'details' : 'grid';

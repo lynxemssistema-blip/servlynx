@@ -3129,6 +3129,212 @@ if ($route === 'download') {
     );
 }
 
+// ==================== MINIATURAS (FOTOS & PDF) + LEITOR PDF MOBILE ====================
+function slx_serve_jpeg_cached(string $filePath, string $nameForHdr): void {
+    $size = @filesize($filePath);
+    if ($size === false || $size === 0) {
+        http_response_code(404);
+        exit;
+    }
+    $mtime = (int)(@filemtime($filePath) ?: time());
+    $etag = '"' . md5($nameForHdr . ':' . $mtime . ':' . $size) . '"';
+    header('Content-Type: image/jpeg');
+    header('Content-Length: ' . $size);
+    header('ETag: ' . $etag);
+    header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $mtime) . ' GMT');
+    header('Cache-Control: private, max-age=86400');
+    header('X-Content-Type-Options: nosniff');
+    if (isset($_SERVER['HTTP_IF_NONE_MATCH']) && trim((string)$_SERVER['HTTP_IF_NONE_MATCH']) === $etag) {
+        http_response_code(304);
+        exit;
+    }
+    readfile($filePath);
+    exit;
+}
+
+function slx_render_thumb_jpeg(string $srcFile, string $ext, int $maxW, string $destFile, int $pageIdx = 0, int $resDpi = 96, int $quality = 78): bool {
+    $tmp = $destFile . '.tmp.' . bin2hex(random_bytes(4));
+    $extLow = strtolower($ext);
+    $ok = false;
+
+    if (class_exists('Imagick')) {
+        try {
+            $im = new Imagick();
+            if ($extLow === 'pdf') {
+                $im->setResolution($resDpi, $resDpi);
+                $im->readImage($srcFile . '[' . max(0, $pageIdx) . ']');
+            } else {
+                $im->readImage($srcFile . '[0]');
+                if (method_exists($im, 'autoOrient')) {
+                    $im->autoOrient();
+                }
+            }
+            $im->setImageBackgroundColor('white');
+            if (defined('Imagick::ALPHACHANNEL_REMOVE')) {
+                $im->setImageAlphaChannel(Imagick::ALPHACHANNEL_REMOVE);
+            }
+            if (defined('Imagick::LAYERMETHOD_FLATTEN')) {
+                $im = $im->mergeImageLayers(Imagick::LAYERMETHOD_FLATTEN);
+            }
+            $iw = $im->getImageWidth();
+            if ($iw > $maxW) {
+                $im->thumbnailImage($maxW, 0);
+            }
+            $im->setImageFormat('jpeg');
+            $im->setImageCompressionQuality($quality);
+            $im->stripImage();
+            $ok = $im->writeImage($tmp);
+            $im->clear();
+            $im->destroy();
+        } catch (Throwable $e) {
+            $ok = false;
+        }
+    }
+
+    if (!$ok && $extLow !== 'pdf' && function_exists('imagecreatefromstring')) {
+        try {
+            $raw = @file_get_contents($srcFile);
+            if ($raw !== false) {
+                $srcImg = @imagecreatefromstring($raw);
+                if ($srcImg !== false) {
+                    if (in_array($extLow, ['jpg', 'jpeg'], true) && function_exists('exif_read_data')) {
+                        $exif = @exif_read_data($srcFile);
+                        $ori = (int)($exif['Orientation'] ?? 1);
+                        if ($ori === 3) $srcImg = imagerotate($srcImg, 180, 0);
+                        elseif ($ori === 6) $srcImg = imagerotate($srcImg, -90, 0);
+                        elseif ($ori === 8) $srcImg = imagerotate($srcImg, 90, 0);
+                    }
+                    $sw = imagesx($srcImg);
+                    $sh = imagesy($srcImg);
+                    if ($sw > 0 && $sh > 0) {
+                        $tw = min($sw, $maxW);
+                        $th = max(1, (int)round($sh * ($tw / $sw)));
+                        $dstImg = imagecreatetruecolor($tw, $th);
+                        $white = imagecolorallocate($dstImg, 255, 255, 255);
+                        imagefill($dstImg, 0, 0, $white);
+                        imagecopyresampled($dstImg, $srcImg, 0, 0, 0, 0, $tw, $th, $sw, $sh);
+                        $ok = @imagejpeg($dstImg, $tmp, $quality);
+                        imagedestroy($dstImg);
+                    }
+                    imagedestroy($srcImg);
+                }
+            }
+        } catch (Throwable $e) {
+            $ok = false;
+        }
+    }
+
+    if ($ok && file_exists($tmp) && filesize($tmp) > 0) {
+        @rename($tmp, $destFile);
+        return true;
+    }
+    if (file_exists($tmp)) @unlink($tmp);
+    return false;
+}
+
+if ($route === 'thumb') {
+    $path = assert_path_allowed($currentUser, $_GET['path'] ?? '', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
+    if ($path === '/' || !$path) {
+        http_response_code(400);
+        exit;
+    }
+    $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+    $allowedThumbExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'heic', 'heif', 'avif', 'pdf'];
+    if (!in_array($ext, $allowedThumbExts, true)) {
+        http_response_code(415);
+        exit;
+    }
+    $w = max(80, min(600, (int)($_GET['w'] ?? 320)));
+    $fetched = fetch_qnap_file($path, true, false);
+    if (empty($fetched['ok']) || empty($fetched['file']) || !file_exists($fetched['file'])) {
+        http_response_code(404);
+        exit;
+    }
+    $srcFile = $fetched['file'];
+    $srcSig = (string)(@filesize($srcFile) ?: 0) . '_' . (string)(@filemtime($srcFile) ?: 0);
+    $cachePath = DOWNLOAD_DIR . '/thumb_' . md5($path . '|' . $w . '|' . $srcSig) . '.jpg';
+    if (!file_exists($cachePath) || filesize($cachePath) === 0) {
+        $ok = slx_render_thumb_jpeg($srcFile, $ext, $w, $cachePath, 0, ($ext === 'pdf' ? 96 : 72), 78);
+        if (!empty($fetched['cleanup'])) @unlink($srcFile);
+        if (!$ok) {
+            http_response_code(422);
+            exit;
+        }
+    } elseif (!empty($fetched['cleanup'])) {
+        @unlink($srcFile);
+    }
+    slx_serve_jpeg_cached($cachePath, basename($path) . '.jpg');
+}
+
+if ($route === 'pdf_info') {
+    $path = assert_path_allowed($currentUser, $_GET['path'] ?? '', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
+    if ($path === '/' || strtolower(pathinfo($path, PATHINFO_EXTENSION)) !== 'pdf') {
+        json_out(['ok' => false, 'error' => 'Arquivo PDF invalido.'], 400);
+    }
+    $fetched = fetch_qnap_file($path, true, false);
+    if (empty($fetched['ok']) || empty($fetched['file']) || !file_exists($fetched['file'])) {
+        json_out(['ok' => false, 'error' => $fetched['error'] ?? 'PDF nao encontrado.'], 404);
+    }
+    $srcFile = $fetched['file'];
+    $pages = 0;
+    if (class_exists('Imagick')) {
+        try {
+            $im = new Imagick();
+            $im->pingImage($srcFile);
+            $pages = (int)$im->getNumberImages();
+            $im->clear();
+            $im->destroy();
+        } catch (Throwable $e) {
+            $pages = 0;
+        }
+    }
+    if ($pages < 1) {
+        $data = @file_get_contents($srcFile, false, null, 0, 8 * 1024 * 1024);
+        if ($data !== false) {
+            $pages = max(1, (int)preg_match_all('/\/Type\s*\/Page(?![s\w])/i', $data));
+        } else {
+            $pages = 1;
+        }
+    }
+    if (!empty($fetched['cleanup'])) @unlink($srcFile);
+    json_out([
+        'ok' => true,
+        'pages' => max(1, $pages),
+        'name' => basename($path)
+    ]);
+}
+
+if ($route === 'pdf_page') {
+    $path = assert_path_allowed($currentUser, $_GET['path'] ?? '', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
+    if ($path === '/' || strtolower(pathinfo($path, PATHINFO_EXTENSION)) !== 'pdf') {
+        http_response_code(400);
+        exit;
+    }
+    $page = max(1, (int)($_GET['page'] ?? 1));
+    $fetched = fetch_qnap_file($path, true, false);
+    if (empty($fetched['ok']) || empty($fetched['file']) || !file_exists($fetched['file'])) {
+        http_response_code(404);
+        exit;
+    }
+    $srcFile = $fetched['file'];
+    $srcSig = (string)(@filesize($srcFile) ?: 0) . '_' . (string)(@filemtime($srcFile) ?: 0);
+    $cachePath = DOWNLOAD_DIR . '/pdfpage_' . md5($path . '|' . $page . '|' . $srcSig) . '.jpg';
+    if (!file_exists($cachePath) || filesize($cachePath) === 0) {
+        $ok = slx_render_thumb_jpeg($srcFile, 'pdf', 1280, $cachePath, $page - 1, 140, 84);
+        if (!empty($fetched['cleanup'])) @unlink($srcFile);
+        if (!$ok) {
+            http_response_code(422);
+            exit;
+        }
+    } elseif (!empty($fetched['cleanup'])) {
+        @unlink($srcFile);
+    }
+    slx_serve_jpeg_cached($cachePath, basename($path) . '_p' . $page . '.jpg');
+}
+
 if ($route === 'preview') {
     $path = assert_path_allowed($currentUser, $_GET['path'] ?? '', 'read');
     assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);

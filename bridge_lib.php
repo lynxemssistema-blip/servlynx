@@ -875,7 +875,13 @@ function cleanup_old_bridge_files() {
         if (!$files) continue;
         foreach ($files as $f) {
             $base = basename($f);
-            $ttl = (strpos($base, 'inline_cache_') === 0) ? 21600 : 180;
+            if (strpos($base, 'thumb_') === 0 || strpos($base, 'pdfpage_') === 0) {
+                $ttl = 86400;
+            } elseif (strpos($base, 'inline_cache_') === 0) {
+                $ttl = 21600;
+            } else {
+                $ttl = 180;
+            }
             if (@filemtime($f) < ($now - $ttl)) {
                 @unlink($f);
             }

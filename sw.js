@@ -1,5 +1,11 @@
-const CACHE_NAME = 'servlynx-drive-v1.0.24';
-const APP_SHELL = ['./', './index.html', './styles.css?v=1.0.24', './landing.css?v=1.0.24', './app.js?v=1.0.24', './manifest.json', './icon.svg', './lynx-logo-forest.svg', './lynx-mark.png'];
+const CACHE_NAME = 'servlynx-drive-v1.0.25';
+const APP_SHELL = ['./', './index.html', './styles.css?v=1.0.25', './landing.css?v=1.0.25', './app.js?v=1.0.25', './manifest.json', './icon.svg', './lynx-logo-forest.svg', './lynx-mark.png'];
+
+self.addEventListener('message', (event) => {
+  if (event.data === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
