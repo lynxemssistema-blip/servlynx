@@ -497,6 +497,146 @@ if ($route === 'change_password_public' && $method === 'POST') {
     json_out(['ok' => true, 'message' => 'Senha alterada com sucesso no ServLynx e no QNAP!']);
 }
 
+function slx_validate_sync_folders(array $user, array $rawPaths): array {
+    $out = [];
+    $seen = [];
+    foreach ($rawPaths as $rp) {
+        $norm = normalize_rel_path((string)$rp);
+        if ($norm === '/' || $norm === '') {
+            continue;
+        }
+        if (isset($seen[$norm])) {
+            continue;
+        }
+        $seen[$norm] = true;
+        $norm = assert_path_allowed($user, $norm, 'list');
+        if (user_has_denied_descendant($user, $norm)) {
+            json_out([
+                'ok' => false,
+                'error' => "A pasta '{$norm}' contem subpastas restritas para seu usuario. Selecione apenas as subpastas especificas liberadas."
+            ], 403);
+        }
+        $eff = get_effective_path_mode($user, $norm);
+        if ($eff !== 'rw' && $eff !== 'ro') {
+            json_out([
+                'ok' => false,
+                'error' => "Sem permissao direta na pasta '{$norm}'. Selecione a subpasta especifica liberada."
+            ], 403);
+        }
+        $out[] = ['path' => $norm, 'mode' => $eff];
+    }
+    if (count($out) === 0) {
+        json_out(['ok' => false, 'error' => 'Selecione pelo menos uma pasta valida para sincronizar (nao pode ser a raiz /).'], 400);
+    }
+    return $out;
+}
+
+function slx_parse_sync_paths_input($raw): array {
+    if (is_array($raw)) {
+        return array_values(array_filter(array_map('strval', $raw), fn($v) => trim($v) !== ''));
+    }
+    $s = trim((string)$raw);
+    if ($s === '') return [];
+    if ($s[0] === '[') {
+        $dec = json_decode($s, true);
+        if (is_array($dec)) {
+            return array_values(array_filter(array_map('strval', $dec), fn($v) => trim($v) !== ''));
+        }
+    }
+    return array_values(array_filter(array_map('trim', explode('|', $s)), fn($v) => $v !== ''));
+}
+
+// Endpoint publico por ticket temporario (uso unico, 30 min) para o instalador Syncthing PC parear sozinho
+if ($route === 'sync_pair_device' && $method === 'POST') {
+    $body = get_json_body();
+    $ticketStr = trim((string)($body['ticket'] ?? ''));
+    $pairUser = null;
+    $folders = null;
+    $tokenUsed = '';
+
+    if ($ticketStr !== '') {
+        $tickets = read_json_file(SYNC_TICKETS_FILE, []);
+        $now = time();
+        foreach ($tickets as $tk => $tv) {
+            if (($tv['expires_at'] ?? 0) < $now) unset($tickets[$tk]);
+        }
+        $tRow = $tickets[$ticketStr] ?? null;
+        if (!is_array($tRow) || ($tRow['expires_at'] ?? 0) < $now) {
+            write_json_file(SYNC_TICKETS_FILE, $tickets);
+            json_out(['ok' => false, 'error' => 'Ticket de pareamento expirado ou invalido. Gere um novo instalador no portal.'], 403);
+        }
+        $users = init_users_if_empty();
+        foreach ($users as $uRow) {
+            if (($uRow['id'] ?? '') === ($tRow['user_id'] ?? '') && !empty($uRow['active'])) {
+                $pairUser = $uRow;
+                break;
+            }
+        }
+        if (!$pairUser) {
+            unset($tickets[$ticketStr]);
+            write_json_file(SYNC_TICKETS_FILE, $tickets);
+            json_out(['ok' => false, 'error' => 'Usuario do ticket nao encontrado ou desativado.'], 403);
+        }
+        $rawPaths = is_array($tRow['paths'] ?? null) ? $tRow['paths'] : [];
+        $folders = slx_validate_sync_folders($pairUser, $rawPaths);
+        unset($tickets[$ticketStr]);
+        write_json_file(SYNC_TICKETS_FILE, $tickets);
+    } else {
+        $authCtx = require_auth();
+        $pairUser = $authCtx['user'];
+        $tokenUsed = $authCtx['token'];
+        $rawPaths = slx_parse_sync_paths_input($body['paths'] ?? []);
+        $folders = slx_validate_sync_folders($pairUser, $rawPaths);
+    }
+
+    $devId = strtoupper(trim((string)($body['device_id'] ?? '')));
+    $devName = trim((string)($body['device_name'] ?? 'Dispositivo'));
+    if ($devId === '') {
+        json_out(['ok' => false, 'error' => 'Informe o ID do dispositivo (Device ID) do Syncthing.'], 400);
+    }
+    $pairRes = call_qnap_bridge('syncthing_pair_device', [
+        'device_id' => $devId,
+        'device_name' => $devName,
+        'owner_user' => $pairUser['name'] ?? ($pairUser['email'] ?? ''),
+        'folders' => $folders
+    ], 25);
+    if (empty($pairRes['ok'])) {
+        json_out(['ok' => false, 'error' => $pairRes['error'] ?? 'Falha ao parear dispositivo no QNAP.'], 502);
+    }
+
+    $normDevId = (string)($pairRes['device_id'] ?? $devId);
+    $devices = read_json_file(SYNC_DEVICES_FILE, []);
+    $foundIdx = -1;
+    foreach ($devices as $idx => $dv) {
+        if (strcasecmp((string)($dv['device_id'] ?? ''), $normDevId) === 0 && ($dv['user_id'] ?? '') === $pairUser['id']) {
+            $foundIdx = $idx;
+            break;
+        }
+    }
+    $record = [
+        'device_id' => $normDevId,
+        'device_name' => (string)($pairRes['device_name'] ?? $devName),
+        'user_id' => $pairUser['id'],
+        'user_name' => $pairUser['name'] ?? '',
+        'kind' => (string)($body['kind'] ?? ($ticketStr !== '' ? 'pc' : 'mobile')),
+        'folders' => $pairRes['folders'] ?? [],
+        'paired_at' => date('c')
+    ];
+    if ($foundIdx >= 0) {
+        $devices[$foundIdx] = $record;
+    } else {
+        $devices[] = $record;
+    }
+    write_json_file(SYNC_DEVICES_FILE, $devices);
+    json_out([
+        'ok' => true,
+        'qnap_device_id' => $pairRes['qnap_device_id'] ?? '',
+        'device_id' => $normDevId,
+        'device_name' => $record['device_name'],
+        'folders' => $pairRes['folders'] ?? []
+    ]);
+}
+
 // A partir daqui todas as rotas exigem autenticacao
 $auth = require_auth();
 $currentUser = $auth['user'];
@@ -1549,6 +1689,443 @@ if ($route === 'drive_installer') {
     $bat = implode("\r\n", $batLines) . "\r\n";
     header('Content-Type: application/octet-stream');
     header("Content-Disposition: attachment; filename=\"Instalar_Drive_ServLynx_{$letter}_{$slug}.bat\"");
+    header('Content-Length: ' . strlen($bat));
+    header('Cache-Control: no-store');
+    echo $bat;
+    exit;
+}
+
+// ==================== SINCRONIZACAO BIDIRECIONAL (DRIVE Y: + SYNCTHING PC/CELULAR) ====================
+if ($route === 'sync_info') {
+    require_permission($currentUser, 'read');
+    $stRes = call_qnap_bridge('syncthing_status', [], 12);
+    $allDevs = read_json_file(SYNC_DEVICES_FILE, []);
+    $isAdm = (($currentUser['role'] ?? '') === 'admin');
+    $visibleDevs = [];
+    foreach ($allDevs as $dv) {
+        if ($isAdm || (($dv['user_id'] ?? '') === ($currentUser['id'] ?? ''))) {
+            $visibleDevs[] = $dv;
+        }
+    }
+    json_out([
+        'ok' => true,
+        'syncthing' => [
+            'online' => !empty($stRes['online']),
+            'device_id' => (string)($stRes['device_id'] ?? ''),
+            'version' => (string)($stRes['version'] ?? ''),
+            'folders_count' => (int)($stRes['folders_count'] ?? 0),
+            'devices_count' => (int)($stRes['devices_count'] ?? 0),
+            'error' => (string)($stRes['error'] ?? '')
+        ],
+        'devices' => $visibleDevs
+    ]);
+}
+
+if ($route === 'sync_unpair_device' && $method === 'POST') {
+    require_permission($currentUser, 'read');
+    $body = get_json_body();
+    $devId = strtoupper(trim((string)($body['device_id'] ?? '')));
+    if ($devId === '') json_out(['ok' => false, 'error' => 'ID do dispositivo obrigatorio.'], 400);
+    $allDevs = read_json_file(SYNC_DEVICES_FILE, []);
+    $isAdm = (($currentUser['role'] ?? '') === 'admin');
+    $targetDev = null;
+    $keep = [];
+    foreach ($allDevs as $dv) {
+        if (strcasecmp((string)($dv['device_id'] ?? ''), $devId) === 0 && ($isAdm || ($dv['user_id'] ?? '') === $currentUser['id'])) {
+            $targetDev = $dv;
+            continue;
+        }
+        $keep[] = $dv;
+    }
+    if (!$targetDev) {
+        json_out(['ok' => false, 'error' => 'Dispositivo nao encontrado ou sem permissao.'], 404);
+    }
+    $stillUsed = false;
+    foreach ($keep as $kdv) {
+        if (strcasecmp((string)($kdv['device_id'] ?? ''), $devId) === 0) {
+            $stillUsed = true;
+            break;
+        }
+    }
+    $res = call_qnap_bridge('syncthing_unpair_device', [
+        'device_id' => $devId,
+        'remove_device' => !$stillUsed
+    ], 20);
+    if (empty($res['ok'])) {
+        json_out(['ok' => false, 'error' => $res['error'] ?? 'Falha ao remover dispositivo no Syncthing.'], 502);
+    }
+    write_json_file(SYNC_DEVICES_FILE, $keep);
+    json_out(['ok' => true, 'device_id' => $devId]);
+}
+
+if ($route === 'sync_installer') {
+    require_permission($currentUser, 'read');
+    $engine = strtolower(trim((string)($_GET['engine'] ?? 'drive_y')));
+    if (!in_array($engine, ['drive_y', 'syncthing'], true)) {
+        $engine = 'drive_y';
+    }
+    $direction = strtolower(trim((string)($_GET['direction'] ?? 'two_way')));
+    if (!in_array($direction, ['two_way', 'qnap_to_pc'], true)) {
+        $direction = 'two_way';
+    }
+    $letter = strtoupper(preg_replace('/[^a-zA-Z]/', '', (string)($_GET['letter'] ?? 'Y')));
+    if (!preg_match('/^[E-Z]$/', $letter)) $letter = 'Y';
+
+    $rawPaths = slx_parse_sync_paths_input($_GET['paths'] ?? '');
+    $validated = slx_validate_sync_folders($currentUser, $rawPaths);
+
+    if ($engine === 'drive_y') {
+        $pairsSeed = [];
+        foreach ($validated as $vf) {
+            $rel = $vf['path'];
+            $segs = explode('/', ltrim($rel, '/'));
+            // Remote relative to Servidor Eco (root mapped at Y:)
+            $subSegs = (strcasecmp($segs[0] ?? '', 'Servidor Eco') === 0) ? array_slice($segs, 1) : $segs;
+            $remoteWin = $letter . ':\\' . implode('\\', $subSegs);
+            $folderBase = end($segs) ?: 'Pasta';
+            $safeName = trim((string)preg_replace('/[\\\\\/:\*\?"<>\|]+/', '_', $folderBase));
+            $effDir = ($vf['mode'] === 'ro') ? 'qnap_to_pc' : $direction;
+            $pairsSeed[] = [
+                'id' => 'p_' . substr(sha1($rel), 0, 10),
+                'label' => $folderBase,
+                'qnap_path' => $rel,
+                'remote' => $remoteWin,
+                'default_local' => 'C:\\ServLynx_Sync\\' . $safeName,
+                'direction' => $effDir
+            ];
+        }
+        $payloadB64 = base64_encode(json_encode(['pairs' => $pairsSeed, 'letter' => $letter], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+        $workerPs = implode("\r\n", [
+            'param([switch]$Once)',
+            '$ErrorActionPreference = "Continue"',
+            '$base = Join-Path $env:LOCALAPPDATA "ServLynxSync"',
+            '$pairsFile = Join-Path $base "pairs.json"',
+            '$logFile = Join-Path $base "sync.log"',
+            '$mtx = New-Object System.Threading.Mutex($false, "Global\\ServLynxSyncWorker")',
+            '$hasLock = $false',
+            'try { $hasLock = $mtx.WaitOne(0, $false) } catch { $hasLock = $false }',
+            'if (-not $hasLock) { exit 0 }',
+            'function Write-SyncLog($msg) {',
+            '  $line = "[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg',
+            '  try { Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8 } catch {}',
+            '}',
+            'function Is-Ignored($rel) {',
+            '  $leaf = Split-Path -Leaf $rel',
+            '  if ($leaf -like "~$*" -or $leaf -eq "Thumbs.db" -or $leaf -eq "desktop.ini" -or $leaf -eq ".DS_Store" -or $leaf -like ".st*") { return $true }',
+            '  if ($rel -match "(^|[\\\\/])(_Historico_Sync|\.stfolder)([\\\\/]|$)") { return $true }',
+            '  return $false',
+            '}',
+            'function Backup-Copy($rootDir, $fullFile, $rel) {',
+            '  try {',
+            '    $stamp = Get-Date -Format "yyyyMMdd_HHmmss"',
+            '    $dst = Join-Path (Join-Path (Join-Path $rootDir "_Historico_Sync") $stamp) $rel',
+            '    $pd = Split-Path -Parent $dst',
+            '    if (-not (Test-Path -LiteralPath $pd)) { New-Item -ItemType Directory -Path $pd -Force | Out-Null }',
+            '    Copy-Item -LiteralPath $fullFile -Destination $dst -Force -ErrorAction SilentlyContinue',
+            '  } catch {}',
+            '}',
+            'function Get-FileMap($root) {',
+            '  $map = @{}',
+            '  if (-not (Test-Path -LiteralPath $root)) { return $map }',
+            '  $len = $root.TrimEnd("\\").Length + 1',
+            '  Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {',
+            '    $rel = $_.FullName.Substring($len)',
+            '    if (-not (Is-Ignored $rel)) {',
+            '      $map[$rel.ToLowerInvariant()] = @{ rel = $rel; full = $_.FullName; t = $_.LastWriteTimeUtc; sz = $_.Length }',
+            '    }',
+            '  }',
+            '  return $map',
+            '}',
+            'function Sync-OnePair($p) {',
+            '  $loc = [string]$p.local',
+            '  $rem = [string]$p.remote',
+            '  $dir = [string]$p.direction',
+            '  if (-not $loc -or -not $rem) { return }',
+            '  if (-not (Test-Path -LiteralPath $loc)) { New-Item -ItemType Directory -Path $loc -Force | Out-Null }',
+            '  if (-not (Test-Path -LiteralPath $rem)) { return }',
+            '  $lMap = Get-FileMap $loc',
+            '  $rMap = Get-FileMap $rem',
+            '  $keys = New-Object System.Collections.Generic.HashSet[string]',
+            '  foreach ($k in $lMap.Keys) { [void]$keys.Add($k) }',
+            '  foreach ($k in $rMap.Keys) { [void]$keys.Add($k) }',
+            '  $copied = 0',
+            '  foreach ($k in $keys) {',
+            '    $li = $lMap[$k]; $ri = $rMap[$k]',
+            '    if ($li -and -not $ri) {',
+            '      if ($dir -eq "two_way") {',
+            '        $dst = Join-Path $rem $li.rel',
+            '        $pd = Split-Path -Parent $dst',
+            '        if (-not (Test-Path -LiteralPath $pd)) { New-Item -ItemType Directory -Path $pd -Force | Out-Null }',
+            '        try { Copy-Item -LiteralPath $li.full -Destination $dst -Force; (Get-Item -LiteralPath $dst).LastWriteTimeUtc = $li.t; $copied++ } catch { Write-SyncLog ("ERR up " + $li.rel) }',
+            '      }',
+            '    } elseif ($ri -and -not $li) {',
+            '      $dst = Join-Path $loc $ri.rel',
+            '      $pd = Split-Path -Parent $dst',
+            '      if (-not (Test-Path -LiteralPath $pd)) { New-Item -ItemType Directory -Path $pd -Force | Out-Null }',
+            '      try { Copy-Item -LiteralPath $ri.full -Destination $dst -Force; (Get-Item -LiteralPath $dst).LastWriteTimeUtc = $ri.t; $copied++ } catch { Write-SyncLog ("ERR dn " + $ri.rel) }',
+            '    } else {',
+            '      $diff = ($li.t - $ri.t).TotalSeconds',
+            '      if ([math]::Abs($diff) -le 2 -and $li.sz -eq $ri.sz) { continue }',
+            '      if ($diff -gt 2 -and $dir -eq "two_way") {',
+            '        Backup-Copy $rem $ri.full $ri.rel',
+            '        try { Copy-Item -LiteralPath $li.full -Destination $ri.full -Force; (Get-Item -LiteralPath $ri.full).LastWriteTimeUtc = $li.t; $copied++ } catch { Write-SyncLog ("ERR upd-rem " + $li.rel) }',
+            '      } elseif ($diff -lt -2 -or ($dir -ne "two_way" -and ($li.sz -ne $ri.sz -or [math]::Abs($diff) -gt 2))) {',
+            '        Backup-Copy $loc $li.full $li.rel',
+            '        try { Copy-Item -LiteralPath $ri.full -Destination $li.full -Force; (Get-Item -LiteralPath $li.full).LastWriteTimeUtc = $ri.t; $copied++ } catch { Write-SyncLog ("ERR upd-loc " + $ri.rel) }',
+            '      }',
+            '    }',
+            '  }',
+            '  if ($copied -gt 0) { Write-SyncLog ("OK " + $p.label + ": " + $copied + " arquivo(s) sincronizado(s)") }',
+            '}',
+            'function Run-AllPairs() {',
+            '  if (-not (Test-Path -LiteralPath $pairsFile)) { return }',
+            '  $list = Get-Content -LiteralPath $pairsFile -Raw -Encoding UTF8 | ConvertFrom-Json',
+            '  if ($list -isnot [System.Array]) { $list = @($list) }',
+            '  foreach ($p in $list) { Sync-OnePair $p }',
+            '}',
+            'try {',
+            '  Write-SyncLog "Sync worker iniciado"',
+            '  Run-AllPairs',
+            '  if ($Once) { exit 0 }',
+            '  while ($true) {',
+            '    Start-Sleep -Seconds 45',
+            '    Run-AllPairs',
+            '  }',
+            '} finally {',
+            '  if ($hasLock) { $mtx.ReleaseMutex() }',
+            '}'
+        ]);
+        $workerB64 = slx_utf16le_base64($workerPs);
+
+        $setupPs = implode("\r\n", [
+            '$ErrorActionPreference = "Continue"',
+            'Add-Type -AssemblyName System.Windows.Forms',
+            "\$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{$payloadB64}')) | ConvertFrom-Json",
+            '$base = Join-Path $env:LOCALAPPDATA "ServLynxSync"',
+            'New-Item -ItemType Directory -Path $base -Force | Out-Null',
+            '$pairsFile = Join-Path $base "pairs.json"',
+            '$workerFile = Join-Path $base "sync_worker.ps1"',
+            "\$workerTxt = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{$workerB64}'))",
+            '[System.IO.File]::WriteAllText($workerFile, $workerTxt, [System.Text.UTF8Encoding]::new($false))',
+            '$existing = @()',
+            'if (Test-Path -LiteralPath $pairsFile) {',
+            '  try { $old = Get-Content -LiteralPath $pairsFile -Raw -Encoding UTF8 | ConvertFrom-Json; if ($old -is [System.Array]) { $existing = @($old) } elseif ($old) { $existing = @($old) } } catch {}',
+            '}',
+            '$byId = @{}',
+            'foreach ($e in $existing) { if ($e.id) { $byId[[string]$e.id] = $e } }',
+            'foreach ($p in $cfg.pairs) {',
+            '  Write-Host ""',
+            '  Write-Host ("Pasta QNAP: " + $p.qnap_path + " (" + $p.remote + ")") -ForegroundColor Cyan',
+            '  Write-Host ("Pasta local padrao: " + $p.default_local)',
+            '  $ans = Read-Host "Enter para usar a padrao, ou digite M para escolher outra pasta no PC"',
+            '  $chosen = [string]$p.default_local',
+            '  if ($ans -eq "M" -or $ans -eq "m") {',
+            '    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+            '    $dlg.Description = ("Escolha a pasta no seu PC para sincronizar com " + $p.label)',
+            '    $dlg.SelectedPath = "C:\\"',
+            '    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $chosen = $dlg.SelectedPath }',
+            '  }',
+            '  if (-not (Test-Path -LiteralPath $chosen)) { New-Item -ItemType Directory -Path $chosen -Force | Out-Null }',
+            '  $byId[[string]$p.id] = [ordered]@{ id = [string]$p.id; label = [string]$p.label; qnap_path = [string]$p.qnap_path; remote = [string]$p.remote; local = $chosen; direction = [string]$p.direction }',
+            '  Write-Host ("[OK] " + $chosen + " <-> " + $p.remote + " (" + $p.direction + ")") -ForegroundColor Green',
+            '}',
+            '$finalList = @($byId.Values)',
+            '[System.IO.File]::WriteAllText($pairsFile, (ConvertTo-Json -InputObject $finalList -Depth 4), [System.Text.UTF8Encoding]::new($false))',
+            '$startVbs = Join-Path ([Environment]::GetFolderPath("Startup")) "ServLynx_Sync.vbs"',
+            '$vbsTxt = \'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File """\' + $workerFile + \'"""", 0, False\'',
+            '[System.IO.File]::WriteAllText($startVbs, $vbsTxt, [System.Text.Encoding]::ASCII)',
+            '$unBat = Join-Path $base "desinstalar_sync.bat"',
+            '$unLines = @("@echo off", "taskkill /F /FI ""WINDOWTITLE eq ServLynxSync*"" >nul 2>&1", ("del /q """ + $startVbs + """ >nul 2>&1"), ("del /q """ + $pairsFile + """ >nul 2>&1"), "echo Sincronizacao ServLynx removida (seus arquivos foram preservados).", "pause")',
+            '[System.IO.File]::WriteAllLines($unBat, $unLines, [System.Text.Encoding]::ASCII)',
+            '$deskLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Sincronizar Agora (ServLynx).lnk"',
+            '$ws = New-Object -ComObject WScript.Shell',
+            '$sc = $ws.CreateShortcut($deskLnk)',
+            '$sc.TargetPath = "powershell.exe"',
+            '$sc.Arguments = ("-NoProfile -ExecutionPolicy Bypass -File """ + $workerFile + """ -Once")',
+            '$sc.Description = "Sincronizar pastas ServLynx agora"',
+            '$sc.IconLocation = "imageres.dll,-230"',
+            '$sc.Save()',
+            'Write-Host ""',
+            'Write-Host "Executando primeira sincronizacao agora (aguarde)..." -ForegroundColor Cyan',
+            '& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $workerFile -Once',
+            'Start-Process wscript.exe -ArgumentList ("`"" + $startVbs + "`"") | Out-Null',
+            'Write-Host ""',
+            'Write-Host "[OK] Sincronizacao bidirecional ativada! Mantem sempre os arquivos mais recentes." -ForegroundColor Green'
+        ]);
+        $setupB64 = slx_utf16le_base64($setupPs);
+        $psCmd = "\$c=[System.IO.File]::ReadAllText(\$env:SLX_BAT_SELF,[System.Text.Encoding]::UTF8);\$s='###SLX_'+'SYNC_B64###';\$e='###SLX_'+'END_SYNC###';\$i=\$c.IndexOf(\$s)+\$s.Length;\$j=\$c.IndexOf(\$e,\$i);\$b=\$c.Substring(\$i,\$j-\$i).Trim();Invoke-Expression([System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(\$b)))";
+        $bat = implode("\r\n", [
+            '@echo off',
+            'chcp 65001 >nul',
+            'set "SLX_BAT_SELF=%~f0"',
+            'title ServLynx - Sincronizacao Bidirecional (Drive Y:)',
+            'echo ==============================================================',
+            'echo   ServLynx - Sincronizacao de Pastas (Drive Y: / Mais Recente)',
+            'echo   Zero peso extra no QNAP - Historico em _Historico_Sync',
+            'echo ==============================================================',
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"{$psCmd}\"",
+            'if /i not "%SLX_NO_PAUSE%"=="1" pause',
+            'exit /b 0',
+            '###SLX_SYNC_B64###',
+            $setupB64,
+            '###SLX_END_SYNC###'
+        ]) . "\r\n";
+        header('Content-Type: application/octet-stream');
+        header('Content-Disposition: attachment; filename="Instalar_Sincronizacao_Y_ServLynx.bat"');
+        header('Content-Length: ' . strlen($bat));
+        header('Cache-Control: no-store');
+        echo $bat;
+        exit;
+    }
+
+    // Engine 2: Syncthing (PC <-> QNAP <-> Celular em tempo real)
+    $ticket = 'slxsync_' . bin2hex(random_bytes(16));
+    $tickets = read_json_file(SYNC_TICKETS_FILE, []);
+    $now = time();
+    foreach ($tickets as $tk => $tv) {
+        if (($tv['expires_at'] ?? 0) < $now) unset($tickets[$tk]);
+    }
+    $ticketPaths = array_map(fn($vf) => $vf['path'], $validated);
+    $tickets[$ticket] = [
+        'user_id' => $currentUser['id'],
+        'paths' => $ticketPaths,
+        'expires_at' => $now + 1800
+    ];
+    write_json_file(SYNC_TICKETS_FILE, $tickets);
+
+    $seedFolders = [];
+    foreach ($validated as $vf) {
+        $rel = $vf['path'];
+        $segs = explode('/', ltrim($rel, '/'));
+        $folderBase = end($segs) ?: 'Pasta';
+        $safeName = trim((string)preg_replace('/[\\\\\/:\*\?"<>\|]+/', '_', $folderBase));
+        $seedFolders[] = [
+            'path' => $rel,
+            'label' => $folderBase,
+            'mode' => ($vf['mode'] === 'ro') ? 'ro' : ($direction === 'qnap_to_pc' ? 'ro' : 'rw'),
+            'default_local' => 'C:\\ServLynx_Sync\\' . $safeName
+        ];
+    }
+    $stPayloadB64 = base64_encode(json_encode([
+        'ticket' => $ticket,
+        'api_url' => 'https://servlynx.lynxems.com.br/api.php?route=sync_pair_device',
+        'folders' => $seedFolders
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+    $stSetupPs = implode("\r\n", [
+        '$ErrorActionPreference = "Continue"',
+        '$ProgressPreference = "SilentlyContinue"',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        "\$d = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{$stPayloadB64}')) | ConvertFrom-Json",
+        '$stDir = Join-Path $env:LOCALAPPDATA "ServLynxSyncthing"',
+        '$stCfg = Join-Path $stDir "config"',
+        'New-Item -ItemType Directory -Path $stCfg -Force | Out-Null',
+        '$stExe = Join-Path $stDir "syncthing.exe"',
+        'if (-not (Test-Path -LiteralPath $stExe)) {',
+        '  Write-Host "Baixando Syncthing v2.2.0 oficial para Windows..." -ForegroundColor Cyan',
+        '  $zip = Join-Path $env:TEMP "syncthing-win-amd64.zip"',
+        '  $ext = Join-Path $env:TEMP "slx_st_win"',
+        '  try {',
+        '    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/syncthing/syncthing/releases/download/v2.2.0/syncthing-windows-amd64-v2.2.0.zip" -OutFile $zip -TimeoutSec 180',
+        '    if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }',
+        '    Expand-Archive -LiteralPath $zip -DestinationPath $ext -Force',
+        '    $found = Get-ChildItem -Path $ext -Recurse -Filter "syncthing.exe" | Select-Object -First 1',
+        '    if ($found) { Copy-Item -LiteralPath $found.FullName -Destination $stExe -Force }',
+        '    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue',
+        '    Remove-Item -LiteralPath $ext -Recurse -Force -ErrorAction SilentlyContinue',
+        '  } catch { Write-Host ("[Erro] Falha ao baixar Syncthing: " + $_.Exception.Message) -ForegroundColor Red; exit 1 }',
+        '}',
+        'if (-not (Test-Path -LiteralPath $stExe)) { Write-Host "[Erro] syncthing.exe nao encontrado." -ForegroundColor Red; exit 1 }',
+        '$cfgXml = Join-Path $stCfg "config.xml"',
+        'if (-not (Test-Path -LiteralPath $cfgXml)) { & $stExe generate ("--home=" + $stCfg) 2>&1 | Out-Null }',
+        '[xml]$xml = Get-Content -LiteralPath $cfgXml -Encoding UTF8',
+        '$apiKey = [string]$xml.configuration.gui.apikey',
+        'if (-not $apiKey) { $apiKey = [Guid]::NewGuid().ToString("N"); $xml.configuration.gui.apikey = $apiKey }',
+        '$xml.configuration.gui.address = "127.0.0.1:8384"',
+        '$xml.configuration.options.startBrowser = "false"',
+        '$xml.configuration.options.urAccepted = "-1"',
+        '$xml.Save($cfgXml)',
+        '$startVbs = Join-Path ([Environment]::GetFolderPath("Startup")) "ServLynx_Syncthing.vbs"',
+        '$vbs = \'CreateObject("WScript.Shell").Run """\' + $stExe + \'""" serve --home="""\' + $stCfg + \'""" --no-browser", 0, False\'',
+        '[System.IO.File]::WriteAllText($startVbs, $vbs, [System.Text.Encoding]::ASCII)',
+        'if (-not (Get-Process syncthing -ErrorAction SilentlyContinue)) { Start-Process -FilePath $stExe -ArgumentList "serve",("--home=" + $stCfg),"--no-browser" -WindowStyle Hidden }',
+        '$hdr = @{ "X-API-Key" = $apiKey }',
+        '$myId = ""',
+        'for ($i = 0; $i -lt 30; $i++) {',
+        '  try { $st = Invoke-RestMethod -Uri "http://127.0.0.1:8384/rest/system/status" -Headers $hdr -TimeoutSec 3; if ($st.myID) { $myId = [string]$st.myID; break } } catch {}',
+        '  Start-Sleep -Milliseconds 700',
+        '}',
+        'if (-not $myId) { Write-Host "[Erro] Syncthing local nao respondeu em 127.0.0.1:8384." -ForegroundColor Red; exit 2 }',
+        '$localMap = @{}',
+        'foreach ($f in $d.folders) {',
+        '  Write-Host ""',
+        '  Write-Host ("Pasta QNAP: " + $f.path) -ForegroundColor Cyan',
+        '  Write-Host ("Pasta local padrao: " + $f.default_local)',
+        '  $ans = Read-Host "Enter para usar a padrao, ou digite M para escolher outra pasta no PC"',
+        '  $chosen = [string]$f.default_local',
+        '  if ($ans -eq "M" -or $ans -eq "m") {',
+        '    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+        '    $dlg.Description = ("Escolha a pasta no PC para sincronizar com " + $f.label)',
+        '    $dlg.SelectedPath = "C:\\"',
+        '    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $chosen = $dlg.SelectedPath }',
+        '  }',
+        '  if (-not (Test-Path -LiteralPath $chosen)) { New-Item -ItemType Directory -Path $chosen -Force | Out-Null }',
+        '  $localMap[[string]$f.path] = $chosen',
+        '}',
+        'Write-Host ""',
+        'Write-Host "Pareando automaticamente com o QNAP (Servidor Eco)..." -ForegroundColor Cyan',
+        '$pairBody = @{ ticket = [string]$d.ticket; device_id = $myId; device_name = $env:COMPUTERNAME; kind = "pc" } | ConvertTo-Json',
+        'try { $pairRes = Invoke-RestMethod -Method Post -Uri ([string]$d.api_url) -ContentType "application/json" -Body $pairBody -TimeoutSec 30 } catch { Write-Host ("[Erro] Falha ao parear no portal: " + $_.Exception.Message) -ForegroundColor Red; exit 3 }',
+        'if (-not $pairRes.ok) { Write-Host ("[Erro] " + $pairRes.error) -ForegroundColor Red; exit 3 }',
+        '$qnapId = [string]$pairRes.qnap_device_id',
+        '$cfgObj = Invoke-RestMethod -Uri "http://127.0.0.1:8384/rest/config" -Headers $hdr -TimeoutSec 10',
+        '$devs = New-Object System.Collections.Generic.List[object]',
+        '$hasQnap = $false',
+        'foreach ($dv in $cfgObj.devices) { if ($dv.deviceID -eq $qnapId) { $hasQnap = $true }; $devs.Add($dv) }',
+        'if (-not $hasQnap) { $devs.Add(@{ deviceID = $qnapId; name = "Servidor Eco (QNAP)"; addresses = @("dynamic"); compression = "metadata"; introducer = $false; autoAcceptFolders = $false }) }',
+        '$cfgObj.devices = $devs.ToArray()',
+        '$fls = New-Object System.Collections.Generic.List[object]',
+        '$existingIds = @{}',
+        'foreach ($fl in $cfgObj.folders) { if ($fl.id -ne "default") { $fls.Add($fl); $existingIds[[string]$fl.id] = $true } }',
+        '$ig = "~$*`nThumbs.db`ndesktop.ini`n.DS_Store`n_Historico_Sync`n"',
+        'foreach ($pf in $pairRes.folders) {',
+        '  $lp = $localMap[[string]$pf.path]',
+        '  if (-not $lp) { continue }',
+        '  $igFile = Join-Path $lp ".stignore"',
+        '  if (-not (Test-Path -LiteralPath $igFile)) { [System.IO.File]::WriteAllText($igFile, $ig, [System.Text.UTF8Encoding]::new($false)) }',
+        '  $ftype = if ($pf.mode -eq "ro") { "receiveonly" } else { "sendreceive" }',
+        '  if (-not $existingIds[[string]$pf.id]) {',
+        '    $fls.Add(@{ id = [string]$pf.id; label = [string]$pf.label; path = $lp; type = $ftype; rescanIntervalS = 3600; fsWatcherEnabled = $true; fsWatcherDelayS = 10; ignorePerms = $true; versioning = @{ type = "trashcan"; params = @{ cleanoutDays = "30" } }; devices = @(@{ deviceID = $myId }, @{ deviceID = $qnapId }) })',
+        '  }',
+        '}',
+        '$cfgObj.folders = $fls.ToArray()',
+        '$cfgJson = ConvertTo-Json -InputObject $cfgObj -Depth 12',
+        'Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:8384/rest/config" -Headers $hdr -ContentType "application/json" -Body $cfgJson -TimeoutSec 15 | Out-Null',
+        'Write-Host ""',
+        'Write-Host "[OK] Syncthing configurado e pareado com o QNAP!" -ForegroundColor Green',
+        'Write-Host "Painel local (opcional): http://127.0.0.1:8384" -ForegroundColor Cyan'
+    ]);
+    $stSetupB64 = slx_utf16le_base64($stSetupPs);
+    $psCmd = "\$c=[System.IO.File]::ReadAllText(\$env:SLX_BAT_SELF,[System.Text.Encoding]::UTF8);\$s='###SLX_'+'ST_B64###';\$e='###SLX_'+'END_ST###';\$i=\$c.IndexOf(\$s)+\$s.Length;\$j=\$c.IndexOf(\$e,\$i);\$b=\$c.Substring(\$i,\$j-\$i).Trim();Invoke-Expression([System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(\$b)))";
+    $bat = implode("\r\n", [
+        '@echo off',
+        'chcp 65001 >nul',
+        'set "SLX_BAT_SELF=%~f0"',
+        'title ServLynx - Sincronizacao Continua PC + Celular (Syncthing)',
+        'echo ==============================================================',
+        'echo   ServLynx - Instalador Syncthing (PC ^<-^> QNAP ^<-^> Celular)',
+        'echo   Sempre mantem os arquivos mais recentes automaticamente',
+        'echo ==============================================================',
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"{$psCmd}\"",
+        'if /i not "%SLX_NO_PAUSE%"=="1" pause',
+        'exit /b 0',
+        '###SLX_ST_B64###',
+        $stSetupB64,
+        '###SLX_END_ST###'
+    ]) . "\r\n";
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="Instalar_Syncthing_ServLynx.bat"');
     header('Content-Length: ' . strlen($bat));
     header('Cache-Control: no-store');
     echo $bat;

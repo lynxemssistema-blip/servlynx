@@ -21,6 +21,12 @@ import subprocess
 import re
 import fcntl
 import threading
+import hashlib
+
+try:
+    import urllib2 as url_req
+except ImportError:
+    import urllib.request as url_req
 
 try:
     import Queue as queue_mod
@@ -2027,6 +2033,212 @@ def handle_set_share_access(payload):
     }
 
 
+def _syncthing_api(method, path, payload=None, timeout=15):
+    """Chama a REST API local (127.0.0.1:8384) do Syncthing no QNAP."""
+    api_key = _load_local_secret("SYNCTHING_API_KEY")
+    if not api_key:
+        return None, "SYNCTHING_API_KEY nao configurada no QNAP"
+    url = "http://127.0.0.1:8384" + path
+    headers = {"X-API-Key": api_key}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = url_req.Request(url, data=data, headers=headers)
+    req.get_method = lambda: method
+    try:
+        resp = url_req.urlopen(req, timeout=timeout)
+        raw = resp.read().decode("utf-8", "replace").strip()
+        if not raw:
+            return {}, None
+        return json.loads(raw), None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _valid_syncthing_id(dev_id):
+    s = str(dev_id or "").strip().upper()
+    if re.match(r"^[A-Z0-9]{7}(-[A-Z0-9]{7}){7}$", s):
+        return s
+    compact = s.replace("-", "").replace(" ", "")
+    if re.match(r"^[A-Z0-9]{56}$", compact):
+        return "-".join([compact[i:i+7] for i in range(0, 56, 7)])
+    return ""
+
+
+def handle_syncthing_status():
+    st, err = _syncthing_api("GET", "/rest/system/status", timeout=8)
+    if err or not isinstance(st, dict):
+        return {"ok": True, "online": False, "error": err or "Syncthing offline"}
+    ver, _ = _syncthing_api("GET", "/rest/system/version", timeout=6)
+    cfg, _ = _syncthing_api("GET", "/rest/config", timeout=8)
+    folders_cnt = len(cfg.get("folders", [])) if isinstance(cfg, dict) else 0
+    devices_cnt = len(cfg.get("devices", [])) if isinstance(cfg, dict) else 0
+    return {
+        "ok": True,
+        "online": True,
+        "device_id": st.get("myID", ""),
+        "version": ver.get("version", "") if isinstance(ver, dict) else "",
+        "folders_count": folders_cnt,
+        "devices_count": max(0, devices_cnt - 1)
+    }
+
+
+def handle_syncthing_pair_device(payload):
+    dev_id = _valid_syncthing_id(payload.get("device_id"))
+    if not dev_id:
+        return {"ok": False, "error": "ID do dispositivo Syncthing invalido (esperado formato XXXXXXX-XXXXXXX-...)."}
+    dev_name = u_str(payload.get("device_name") or "Dispositivo ServLynx").strip()[:64] or "Dispositivo ServLynx"
+    raw_folders = payload.get("folders") or []
+    if not isinstance(raw_folders, list) or len(raw_folders) == 0:
+        return {"ok": False, "error": "Selecione pelo menos uma pasta para sincronizar."}
+
+    st, err = _syncthing_api("GET", "/rest/system/status", timeout=8)
+    if err or not isinstance(st, dict):
+        return {"ok": False, "error": "Syncthing offline no QNAP: %s" % (err or "")}
+    my_id = st.get("myID", "")
+
+    cfg, err_cfg = _syncthing_api("GET", "/rest/config", timeout=12)
+    if err_cfg or not isinstance(cfg, dict):
+        return {"ok": False, "error": "Falha ao ler configuracao do Syncthing: %s" % (err_cfg or "")}
+
+    devices = cfg.setdefault("devices", [])
+    existing_dev = None
+    for d in devices:
+        if str(d.get("deviceID", "")).upper() == dev_id:
+            existing_dev = d
+            break
+    if existing_dev is None:
+        devices.append({
+            "deviceID": dev_id,
+            "name": dev_name,
+            "addresses": ["dynamic"],
+            "compression": "metadata",
+            "introducer": False,
+            "autoAcceptFolders": False
+        })
+    else:
+        existing_dev["name"] = dev_name
+        existing_dev["autoAcceptFolders"] = False
+
+    folders = cfg.setdefault("folders", [])
+    paired_out = []
+    ignore_lines = "\n".join(["~$*", "Thumbs.db", "desktop.ini", ".DS_Store", "_Historico_Sync", ""])
+
+    for f_req in raw_folders:
+        rel_in = f_req.get("path") if isinstance(f_req, dict) else f_req
+        mode = str(f_req.get("mode", "rw") if isinstance(f_req, dict) else "rw").lower()
+        if mode not in ("rw", "ro"):
+            mode = "ro"
+        try:
+            full_dir, rel_norm = safe_join(rel_in)
+        except Exception as exc:
+            return {"ok": False, "error": "Caminho invalido: %s" % exc}
+        if rel_norm == "/" or not os.path.isdir(full_dir):
+            return {"ok": False, "error": "Pasta nao encontrada no QNAP: %s" % rel_norm}
+
+        # Cria .stignore apenas se ainda nao existir
+        stignore = os.path.join(full_dir, ".stignore")
+        if not os.path.exists(stignore):
+            try:
+                with open(stignore, "wb") as igf:
+                    igf.write(ignore_lines.encode("utf-8"))
+            except Exception:
+                pass
+        stfolder = os.path.join(full_dir, ".stfolder")
+        if not os.path.exists(stfolder):
+            try:
+                os.makedirs(stfolder, 0o755)
+            except Exception:
+                pass
+
+        tag = "rw" if mode == "rw" else "ro"
+        h = hashlib.sha1(b_str(rel_norm)).hexdigest()[:12]
+        fid = "slx_%s_%s" % (tag, h)
+        base_lbl = os.path.basename(rel_norm.rstrip("/")) or "Pasta"
+        flabel = base_lbl if mode == "rw" else (base_lbl + " (Somente Leitura)")
+        ftype = "sendreceive" if mode == "rw" else "sendonly"
+
+        existing_fl = None
+        for fl in folders:
+            if fl.get("id") == fid:
+                existing_fl = fl
+                break
+        if existing_fl is None:
+            existing_fl = {
+                "id": fid,
+                "label": flabel,
+                "path": full_dir,
+                "type": ftype,
+                "rescanIntervalS": 3600,
+                "fsWatcherEnabled": True,
+                "fsWatcherDelayS": 10,
+                "ignorePerms": True,
+                "autoNormalize": True,
+                "versioning": {
+                    "type": "trashcan",
+                    "params": {"cleanoutDays": "30"}
+                },
+                "devices": [{"deviceID": my_id}]
+            }
+            folders.append(existing_fl)
+        else:
+            existing_fl["path"] = full_dir
+            existing_fl["type"] = ftype
+            existing_fl["ignorePerms"] = True
+            existing_fl["fsWatcherEnabled"] = True
+
+        fl_devs = existing_fl.setdefault("devices", [])
+        if not any(str(x.get("deviceID", "")).upper() == my_id.upper() for x in fl_devs):
+            fl_devs.append({"deviceID": my_id})
+        if not any(str(x.get("deviceID", "")).upper() == dev_id for x in fl_devs):
+            fl_devs.append({"deviceID": dev_id})
+
+        paired_out.append({
+            "id": fid,
+            "label": flabel,
+            "path": u_str(rel_norm),
+            "mode": mode,
+            "type": ftype
+        })
+
+    _, put_err = _syncthing_api("PUT", "/rest/config", payload=cfg, timeout=18)
+    if put_err:
+        return {"ok": False, "error": "Falha ao gravar configuracao no Syncthing: %s" % put_err}
+    return {
+        "ok": True,
+        "qnap_device_id": my_id,
+        "device_id": dev_id,
+        "device_name": dev_name,
+        "folders": paired_out
+    }
+
+
+def handle_syncthing_unpair_device(payload):
+    dev_id = _valid_syncthing_id(payload.get("device_id"))
+    if not dev_id:
+        return {"ok": False, "error": "ID do dispositivo Syncthing invalido."}
+    remove_device = bool(payload.get("remove_device", True))
+    folder_ids = set(payload.get("folder_ids") or [])
+
+    cfg, err_cfg = _syncthing_api("GET", "/rest/config", timeout=12)
+    if err_cfg or not isinstance(cfg, dict):
+        return {"ok": False, "error": "Falha ao ler configuracao do Syncthing: %s" % (err_cfg or "")}
+
+    for fl in cfg.get("folders", []):
+        if folder_ids and fl.get("id") not in folder_ids:
+            continue
+        fl["devices"] = [d for d in fl.get("devices", []) if str(d.get("deviceID", "")).upper() != dev_id]
+
+    if remove_device:
+        cfg["devices"] = [d for d in cfg.get("devices", []) if str(d.get("deviceID", "")).upper() != dev_id]
+
+    _, put_err = _syncthing_api("PUT", "/rest/config", payload=cfg, timeout=15)
+    if put_err:
+        return {"ok": False, "error": "Falha ao atualizar configuracao do Syncthing: %s" % put_err}
+    return {"ok": True, "device_id": dev_id}
+
+
 def dispatch_task(task):
     action = task.get("action")
     payload = task.get("payload") or {}
@@ -2081,6 +2293,12 @@ def dispatch_task(task):
             return handle_set_qnap_user_access(payload)
         if action == "qnap_action":
             return handle_qnap_action(payload)
+        if action == "syncthing_status":
+            return handle_syncthing_status()
+        if action == "syncthing_pair_device":
+            return handle_syncthing_pair_device(payload)
+        if action == "syncthing_unpair_device":
+            return handle_syncthing_unpair_device(payload)
         return {"ok": False, "error": "Acao nao suportada: " + str(action)}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

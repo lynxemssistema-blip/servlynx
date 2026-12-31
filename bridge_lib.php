@@ -23,6 +23,8 @@ define('RESET_TOKENS_FILE', DATA_DIR . '/reset_tokens.json');
 define('NOTIFY_CONFIG_FILE', DATA_DIR . '/notify_config.json');
 define('RATE_LIMIT_FILE', DATA_DIR . '/rate_limit.json');
 define('DAV_LOCKS_FILE', DATA_DIR . '/dav_locks.json');
+define('SYNC_DEVICES_FILE', DATA_DIR . '/sync_devices.json');
+define('SYNC_TICKETS_FILE', DATA_DIR . '/sync_tickets.json');
 
 function slx_secret($key, $envName = '') {
     static $cfg = null;

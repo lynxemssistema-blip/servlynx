@@ -4870,6 +4870,251 @@
     };
   }
 
+  async function openSyncModal(explicitPath = null) {
+    const startPath = (explicitPath && explicitPath !== '/') ? explicitPath : (currentPath() !== '/' ? currentPath() : '/Servidor Eco');
+    const selectedSet = new Set();
+
+    showModal('🔄 Sincronizar Pastas — PC, QNAP e Celular', `
+      <div class="drive-option-card">
+        <h4>1. Escolha quais pastas do QNAP deseja sincronizar</h4>
+        <p style="font-size:12px;margin-bottom:8px">
+          Cada usuário vê e escolhe apenas as pastas liberadas para sua conta.
+          <strong>Atenção SolidWorks:</strong> para montagens editadas em equipe, prefira abrir direto pelo <code>Y:</code> (evita conflitos de arquivo). Para pastas individuais, documentos, PDFs e trabalho offline, a sincronização bidirecional funciona perfeitamente.
+        </p>
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
+          <input type="text" id="syncBrowsePath" value="${escapeHtml(startPath)}" style="flex:1;min-width:180px" placeholder="/Servidor Eco" />
+          <button type="button" class="btn-sm" id="btnSyncBrowse">📂 Listar Subpastas</button>
+          <button type="button" class="btn-sm" id="btnSyncAddTyped">➕ Adicionar esta pasta</button>
+        </div>
+        <div id="syncFolderList" style="max-height:145px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px 8px;background:#fff;font-size:12.5px">
+          <span style="color:var(--text-muted)">Carregando pastas liberadas...</span>
+        </div>
+        <div id="syncSelectedWrap" style="margin-top:8px;font-size:12px">
+          <strong>Pastas selecionadas:</strong> <span id="syncSelectedTags" style="color:var(--text-muted)">nenhuma ainda</span>
+        </div>
+      </div>
+
+      <div class="drive-option-card">
+        <h4>Opção 1 — Sincronização Leve no PC via Drive Y: (Zero peso no QNAP)</h4>
+        <p style="font-size:12px;margin-bottom:8px">Mantém uma pasta do seu PC sincronizada com a pasta escolhida no <code>Y:</code> (funciona offline e envia/recebe automaticamente sempre mantendo o arquivo <strong>mais recente</strong>). Versões substituídas ficam salvas em <code>_Historico_Sync</code>.</p>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="syncDirSel" style="max-width:340px">
+            <option value="two_way" selected>🔄 Dois Lados — Sempre manter o mais recente</option>
+            <option value="qnap_to_pc">⬇️ Somente Baixar (QNAP → PC)</option>
+          </select>
+          <button type="button" class="btn-primary" id="btnDlDriveYSync">📥 Baixar Configurador (Drive Y:)</button>
+        </div>
+      </div>
+
+      <div class="drive-option-card" style="margin-bottom:0">
+        <h4>Opção 2 — Sincronização Contínua PC + Celular (Syncthing — Wi-Fi / 4G / Tailscale)</h4>
+        <div id="syncStStatus" style="font-size:12px;margin-bottom:8px;color:var(--text-muted)">Verificando serviço Syncthing no QNAP...</div>
+        <div id="syncQnapIdWrap" class="copy-row hidden" style="margin-bottom:10px">
+          <input type="text" readonly id="syncQnapIdVal" value="" />
+          <button type="button" class="btn-sm" id="btnCopyQnapStId">Copiar ID do QNAP</button>
+        </div>
+        <div class="drive-grid-2" style="gap:10px;margin-bottom:10px">
+          <div style="background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px">
+            <strong style="font-size:12.5px;display:block;margin-bottom:4px">💻 No Computador (Windows)</strong>
+            <p style="font-size:11.5px;margin:0 0 8px">Instala o Syncthing no PC, deixa você escolher a pasta local de cada pasta marcada acima e pareia automaticamente com o QNAP.</p>
+            <button type="button" class="btn-primary" id="btnDlSyncthingPc">📥 Baixar Instalador Syncthing (PC)</button>
+          </div>
+          <div style="background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px">
+            <strong style="font-size:12.5px;display:block;margin-bottom:4px">📱 No Celular (Android / iPhone)</strong>
+            <p style="font-size:11.5px;margin:0 0 6px">Instale <strong>Syncthing-Fork</strong> (Android) ou <strong>Möbius Sync</strong> (iPhone), copie o <em>ID do dispositivo</em> do app e cole abaixo:</p>
+            <input type="text" id="syncMobName" placeholder="Nome (ex: Celular Edson)" style="width:100%;margin-bottom:5px;font-size:12px" />
+            <input type="text" id="syncMobId" placeholder="ID Syncthing (XXXXXXX-XXXXXXX-...)" style="width:100%;margin-bottom:6px;font-size:11.5px;font-family:Consolas,monospace" />
+            <button type="button" class="btn-secondary" id="btnPairMobile" style="width:100%">📱 Parear Celular com Pastas Selecionadas</button>
+          </div>
+        </div>
+        <div id="syncDevicesWrap" style="font-size:12px;border-top:1px solid var(--border);padding-top:8px">
+          <strong>Dispositivos pareados:</strong>
+          <div id="syncDevicesList" style="margin-top:4px;color:var(--text-muted)">Carregando...</div>
+        </div>
+      </div>
+    `, [{ text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }], true);
+
+    const renderSelected = () => {
+      const wrap = $('syncSelectedTags');
+      if (!wrap) return;
+      if (!selectedSet.size) {
+        wrap.innerHTML = '<span style="color:var(--text-muted)">nenhuma ainda — marque pelo menos uma pasta acima</span>';
+        return;
+      }
+      wrap.innerHTML = Array.from(selectedSet).map((p) =>
+        `<span class="drive-feature-chip" style="margin:2px 4px 2px 0">${escapeHtml(p)} <a href="#" data-rm-sync="${escapeHtml(p)}" style="color:#b91c1c;text-decoration:none;margin-left:4px;font-weight:700">×</a></span>`
+      ).join('');
+      wrap.querySelectorAll('[data-rm-sync]').forEach((a) => {
+        a.onclick = (ev) => {
+          ev.preventDefault();
+          selectedSet.delete(a.dataset.rmSync);
+          renderSelected();
+          const box = $('syncFolderList')?.querySelector(`input[data-sync-path="${CSS.escape(a.dataset.rmSync)}"]`);
+          if (box) box.checked = false;
+        };
+      });
+    };
+
+    const loadFolderChecks = async (targetDir) => {
+      const listEl = $('syncFolderList');
+      if (!listEl) return;
+      listEl.innerHTML = '<span style="color:var(--text-muted)">Carregando subpastas...</span>';
+      try {
+        const res = await apiFetch('files', { query: { path: targetDir } });
+        const dirs = (res.items || []).filter((it) => it.is_dir);
+        if (!dirs.length) {
+          listEl.innerHTML = `<span style="color:var(--text-muted)">Nenhuma subpasta em <code>${escapeHtml(targetDir)}</code>. Clique em "Adicionar esta pasta" acima para sincronizar ela mesma.</span>`;
+          return;
+        }
+        listEl.innerHTML = dirs.map((d) => {
+          const p = d.path || ((targetDir === '/' ? '' : targetDir) + '/' + d.name);
+          const chk = selectedSet.has(p) ? 'checked' : '';
+          return `<label style="display:flex;align-items:center;gap:8px;padding:3px 2px;cursor:pointer">
+            <input type="checkbox" data-sync-path="${escapeHtml(p)}" ${chk} />
+            <span>📁 <strong>${escapeHtml(d.name)}</strong> <small style="color:var(--text-muted)">${escapeHtml(p)}</small></span>
+          </label>`;
+        }).join('');
+        listEl.querySelectorAll('input[data-sync-path]').forEach((cb) => {
+          cb.onchange = () => {
+            if (cb.checked) selectedSet.add(cb.dataset.syncPath);
+            else selectedSet.delete(cb.dataset.syncPath);
+            renderSelected();
+          };
+        });
+      } catch (err) {
+        listEl.innerHTML = `<span style="color:#b91c1c">${escapeHtml(err.message || 'Erro ao listar pastas.')}</span>`;
+      }
+    };
+
+    const loadSyncInfo = async () => {
+      try {
+        const res = await apiFetch('sync_info');
+        const st = res.syncthing || {};
+        const stEl = $('syncStStatus');
+        if (stEl) {
+          if (st.online) {
+            stEl.innerHTML = `<span class="badge badge-ok">Syncthing Online (${escapeHtml(st.version || 'v2')})</span> · ${st.folders_count || 0} pasta(s) ativa(s) · ${st.devices_count || 0} dispositivo(s)`;
+            if (st.device_id && $('syncQnapIdVal') && $('syncQnapIdWrap')) {
+              $('syncQnapIdVal').value = st.device_id;
+              $('syncQnapIdWrap').classList.remove('hidden');
+            }
+          } else {
+            stEl.innerHTML = `<span class="badge badge-off">Syncthing Offline</span> ${escapeHtml(st.error || '')}`;
+          }
+        }
+        const devList = $('syncDevicesList');
+        if (devList) {
+          const devs = res.devices || [];
+          if (!devs.length) {
+            devList.innerHTML = '<span style="color:var(--text-muted)">Nenhum dispositivo pareado ainda.</span>';
+          } else {
+            devList.innerHTML = devs.map((dv) => {
+              const fls = (dv.folders || []).map((f) => escapeHtml(f.path || f.label || '')).join(', ');
+              return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px dashed #e2e8f0">
+                <div><strong>${dv.kind === 'mobile' ? '📱' : '💻'} ${escapeHtml(dv.device_name || dv.device_id)}</strong><div style="font-size:11px;color:var(--text-muted)">${fls || '—'}</div></div>
+                <button type="button" class="btn-danger-sm" data-unpair="${escapeHtml(dv.device_id)}">Remover</button>
+              </div>`;
+            }).join('');
+            devList.querySelectorAll('[data-unpair]').forEach((btn) => {
+              btn.onclick = async () => {
+                btn.disabled = true;
+                try {
+                  await apiFetch('sync_unpair_device', { method: 'POST', json: { device_id: btn.dataset.unpair } });
+                  toast('Dispositivo removido (arquivos preservados).', 'ok');
+                  loadSyncInfo();
+                } catch (err) {
+                  toast(err.message || 'Erro ao remover.', 'err');
+                  btn.disabled = false;
+                }
+              };
+            });
+          }
+        }
+      } catch (err) {
+        if ($('syncStStatus')) $('syncStStatus').textContent = err.message || 'Erro ao consultar Syncthing.';
+      }
+    };
+
+    const getPathsArr = () => {
+      const arr = Array.from(selectedSet);
+      if (!arr.length) {
+        toast('Selecione pelo menos uma pasta no passo 1 acima.', 'err');
+        return null;
+      }
+      return arr;
+    };
+
+    const downloadSyncInstaller = (engine) => {
+      const paths = getPathsArr();
+      if (!paths) return;
+      const dir = $('syncDirSel')?.value || 'two_way';
+      const qs = new URLSearchParams({
+        route: 'sync_installer',
+        engine,
+        direction: dir,
+        letter: localStorage.getItem('servlynx_drive_letter') || 'Y',
+        paths: paths.join('|'),
+        token: state.token || ''
+      });
+      const a = document.createElement('a');
+      a.href = `${window.location.origin}/api.php?${qs.toString()}`;
+      a.download = engine === 'drive_y' ? 'Instalar_Sincronizacao_Y_ServLynx.bat' : 'Instalar_Syncthing_ServLynx.bat';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast(engine === 'drive_y' ? 'Configurador de sincronização (Drive Y:) baixado!' : 'Instalador Syncthing (PC) baixado!', 'ok');
+    };
+
+    $('btnSyncBrowse').onclick = () => loadFolderChecks(($('syncBrowsePath')?.value || '/Servidor Eco').trim() || '/');
+    $('btnSyncAddTyped').onclick = () => {
+      const p = ($('syncBrowsePath')?.value || '').trim();
+      if (!p || p === '/') {
+        toast('Informe uma pasta específica (não pode ser a raiz /).', 'err');
+        return;
+      }
+      selectedSet.add(p.startsWith('/') ? p : '/' + p);
+      renderSelected();
+    };
+    $('btnDlDriveYSync').onclick = () => downloadSyncInstaller('drive_y');
+    $('btnDlSyncthingPc').onclick = () => downloadSyncInstaller('syncthing');
+    $('btnCopyQnapStId').onclick = () => copyTextToClipboard($('syncQnapIdVal').value, 'ID do QNAP copiado! Cole no app do celular.');
+    $('btnPairMobile').onclick = async () => {
+      const paths = getPathsArr();
+      if (!paths) return;
+      const devId = ($('syncMobId')?.value || '').trim();
+      const devName = ($('syncMobName')?.value || '').trim() || 'Celular ServLynx';
+      if (!devId) {
+        toast('Cole o ID do dispositivo exibido no app do celular.', 'err');
+        return;
+      }
+      const btn = $('btnPairMobile');
+      btn.disabled = true;
+      btn.textContent = 'Pareando...';
+      try {
+        const res = await apiFetch('sync_pair_device', {
+          method: 'POST',
+          json: { device_id: devId, device_name: devName, kind: 'mobile', paths }
+        });
+        toast(`Celular "${devName}" pareado! Agora adicione o ID do QNAP no app do celular.`, 'ok');
+        if (res.qnap_device_id && $('syncQnapIdVal')) {
+          $('syncQnapIdVal').value = res.qnap_device_id;
+          $('syncQnapIdWrap')?.classList.remove('hidden');
+        }
+        $('syncMobId').value = '';
+        loadSyncInfo();
+      } catch (err) {
+        toast(err.message || 'Erro ao parear celular.', 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '📱 Parear Celular com Pastas Selecionadas';
+      }
+    };
+
+    renderSelected();
+    loadFolderChecks(startPath);
+    loadSyncInfo();
+  }
+
   function openDriveTutorialVideoModal() {
     const streamUrl = `${API_URL}?route=tutorial_video&token=${encodeURIComponent(state.token || '')}`;
     const dlUrl = `${API_URL}?route=tutorial_video&download=1&token=${encodeURIComponent(state.token || '')}`;
@@ -5022,6 +5267,7 @@
     $('btnConnectQnap').onclick = openConnectQnapModal;
     $('topBridgeBadge').onclick = openConnectQnapModal;
     $('btnOpenDriveModal').onclick = () => openDriveModal();
+    if ($('btnOpenSyncModal')) $('btnOpenSyncModal').onclick = () => openSyncModal();
     if ($('btnTopTutorialVideo')) $('btnTopTutorialVideo').onclick = () => openDriveTutorialVideoModal();
     $('btnSideConnectQnap').onclick = () => { toggleSidebar(false); openConnectQnapModal(); };
     $('btnSideDrive').onclick = () => { toggleSidebar(false); openDriveModal(); };
