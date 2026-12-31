@@ -102,6 +102,47 @@ function write_json_file($path, $data) {
     return false;
 }
 
+function slx_with_json_lock($jsonPath, callable $callback) {
+    $dir = dirname($jsonPath);
+    if (!is_dir($dir)) @mkdir($dir, 0755, true);
+    $lockFile = $jsonPath . '.lock';
+    $fp = @fopen($lockFile, 'c+');
+    if ($fp) @flock($fp, LOCK_EX);
+    try {
+        return $callback();
+    } finally {
+        if ($fp) {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
+        }
+    }
+}
+
+function slx_sessions_set($token, array $entry) {
+    $tok = (string)$token;
+    if ($tok === '') return false;
+    return slx_with_json_lock(SESSIONS_FILE, function () use ($tok, $entry) {
+        $sessions = read_json_file(SESSIONS_FILE, []);
+        $now = time();
+        foreach ($sessions as $k => $s) {
+            if (($s['expires_at'] ?? 0) < $now) unset($sessions[$k]);
+        }
+        $sessions[$tok] = $entry;
+        return write_json_file(SESSIONS_FILE, $sessions);
+    });
+}
+
+function slx_sessions_remove($token) {
+    $tok = (string)$token;
+    if ($tok === '') return false;
+    return slx_with_json_lock(SESSIONS_FILE, function () use ($tok) {
+        $sessions = read_json_file(SESSIONS_FILE, []);
+        if (!isset($sessions[$tok])) return true;
+        unset($sessions[$tok]);
+        return write_json_file(SESSIONS_FILE, $sessions);
+    });
+}
+
 function hash_password_portable($password, $salt = null) {
     return password_hash((string)$password, PASSWORD_DEFAULT);
 }
@@ -471,17 +512,19 @@ function slx_set_private_folder_unlocked($sessionToken, $pfId, $unlocked = true)
     $tok = trim((string)$sessionToken);
     $id = trim((string)$pfId);
     if ($tok === '' || $id === '') return false;
-    $sessions = read_json_file(SESSIONS_FILE, []);
-    if (!isset($sessions[$tok]) || !is_array($sessions[$tok])) return false;
-    if (!isset($sessions[$tok]['unlocked_vaults']) || !is_array($sessions[$tok]['unlocked_vaults'])) {
-        $sessions[$tok]['unlocked_vaults'] = [];
-    }
-    if ($unlocked) {
-        $sessions[$tok]['unlocked_vaults'][$id] = time();
-    } else {
-        unset($sessions[$tok]['unlocked_vaults'][$id]);
-    }
-    return write_json_file(SESSIONS_FILE, $sessions);
+    return slx_with_json_lock(SESSIONS_FILE, function () use ($tok, $id, $unlocked) {
+        $sessions = read_json_file(SESSIONS_FILE, []);
+        if (!isset($sessions[$tok]) || !is_array($sessions[$tok])) return false;
+        if (!isset($sessions[$tok]['unlocked_vaults']) || !is_array($sessions[$tok]['unlocked_vaults'])) {
+            $sessions[$tok]['unlocked_vaults'] = [];
+        }
+        if ($unlocked) {
+            $sessions[$tok]['unlocked_vaults'][$id] = time();
+        } else {
+            unset($sessions[$tok]['unlocked_vaults'][$id]);
+        }
+        return write_json_file(SESSIONS_FILE, $sessions);
+    });
 }
 
 function get_direct_path_mode($user, $path) {
@@ -810,26 +853,28 @@ function clear_rate_limit($bucket, $key) {
 
 function revoke_user_sessions($userId, $keepToken = '') {
     if (!$userId) return 0;
-    $sessions = read_json_file(SESSIONS_FILE, []);
-    $now = time();
-    $removed = 0;
-    $dirty = false;
-    foreach ($sessions as $tok => $sess) {
-        if (($sess['expires_at'] ?? 0) < $now) {
-            unset($sessions[$tok]);
-            $dirty = true;
-            continue;
+    return slx_with_json_lock(SESSIONS_FILE, function () use ($userId, $keepToken) {
+        $sessions = read_json_file(SESSIONS_FILE, []);
+        $now = time();
+        $removed = 0;
+        $dirty = false;
+        foreach ($sessions as $tok => $sess) {
+            if (($sess['expires_at'] ?? 0) < $now) {
+                unset($sessions[$tok]);
+                $dirty = true;
+                continue;
+            }
+            if (($sess['user_id'] ?? '') === $userId && ($keepToken === '' || $tok !== $keepToken)) {
+                unset($sessions[$tok]);
+                $removed++;
+                $dirty = true;
+            }
         }
-        if (($sess['user_id'] ?? '') === $userId && ($keepToken === '' || $tok !== $keepToken)) {
-            unset($sessions[$tok]);
-            $removed++;
-            $dirty = true;
+        if ($dirty) {
+            write_json_file(SESSIONS_FILE, $sessions);
         }
-    }
-    if ($dirty) {
-        write_json_file(SESSIONS_FILE, $sessions);
-    }
-    return $removed;
+        return $removed;
+    });
 }
 
 function filter_items_for_user($user, $path, $items, $sessionToken = '') {
@@ -902,7 +947,8 @@ function call_qnap_bridge($action, $payload = [], $timeout_sec = 22) {
     ];
     write_json_file($taskFile, $task);
 
-    $deadline = microtime(true) + $timeout_sec;
+    $started = microtime(true);
+    $deadline = $started + $timeout_sec;
     while (microtime(true) < $deadline) {
         if (file_exists($respFile)) {
             $resp = read_json_file($respFile, null);
@@ -911,7 +957,7 @@ function call_qnap_bridge($action, $payload = [], $timeout_sec = 22) {
                 return $resp;
             }
         }
-        usleep(40000);
+        usleep((microtime(true) - $started) < 2.0 ? 40000 : 80000);
     }
 
     @unlink($taskFile);

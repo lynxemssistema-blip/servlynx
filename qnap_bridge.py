@@ -73,10 +73,25 @@ HIDDEN_SYSTEM_NAMES = set([
 ])
 
 
+_LOG_LOCK = threading.Lock()
+_ADMIN_MUTEX = threading.Lock()
+_STATE_PUSH_LOCK = threading.Lock()
+_ADMIN_MUTATE_ACTIONS = set([
+    "create_share", "create_private_share", "delete_share", "set_share_access",
+    "create_qnap_user", "change_qnap_password", "delete_qnap_user",
+    "set_qnap_user_access", "syncthing_pair_device", "syncthing_unpair_device"
+])
+_HEAVY_ACTIONS = set([
+    "upload_pull", "download_push", "copy", "move",
+    "delete", "search", "compress_archive", "extract_archive"
+])
+
+
 def log(msg):
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    print("[%s] %s" % (ts, msg))
-    sys.stdout.flush()
+    with _LOG_LOCK:
+        print("[%s] %s" % (ts, msg))
+        sys.stdout.flush()
 
 
 def b_str(s):
@@ -2321,7 +2336,7 @@ def handle_syncthing_unpair_device(payload):
     return {"ok": True, "device_id": dev_id}
 
 
-def dispatch_task(task):
+def _dispatch_task_inner(task):
     action = task.get("action")
     payload = task.get("payload") or {}
     try:
@@ -2386,6 +2401,57 @@ def dispatch_task(task):
         return {"ok": False, "error": "Acao nao suportada: " + str(action)}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def dispatch_task(task):
+    action = task.get("action")
+    if action in _ADMIN_MUTATE_ACTIONS:
+        with _ADMIN_MUTEX:
+            return _dispatch_task_inner(task)
+    return _dispatch_task_inner(task)
+
+
+def _worker_loop(q, name):
+    while True:
+        task = q.get()
+        try:
+            tid = task.get("id")
+            log("[%s] Executando tarefa [%s]: %s" % (name, tid, task.get("action")))
+            result = dispatch_task(task)
+            curl_json("bridge_reply", {"id": tid, "result": result}, timeout=20)
+        except Exception as exc:
+            log("[%s] Erro no worker: %s" % (name, str(exc)))
+        finally:
+            q.task_done()
+
+
+def _start_worker_pool():
+    fast_q = queue_mod.Queue(maxsize=64)
+    io_q = queue_mod.Queue(maxsize=64)
+    for i in range(1, 4):
+        t = threading.Thread(target=_worker_loop, args=(fast_q, "fast-%d" % i))
+        t.daemon = True
+        t.start()
+    for i in range(1, 3):
+        t = threading.Thread(target=_worker_loop, args=(io_q, "io-%d" % i))
+        t.daemon = True
+        t.start()
+    return fast_q, io_q
+
+
+def _push_state_async():
+    if not _STATE_PUSH_LOCK.acquire(False):
+        return
+
+    def _run():
+        try:
+            push_initial_state()
+        finally:
+            _STATE_PUSH_LOCK.release()
+
+    t = threading.Thread(target=_run)
+    t.daemon = True
+    t.start()
 
 
 def push_initial_state():
@@ -2456,20 +2522,31 @@ def main():
         daemonize("/share/CACHEDEV1_DATA/.servlynx/bridge.log")
     acquire_single_instance_lock()
     log("Iniciando ServLynx QNAP Native Bridge Agent (PID %d)..." % os.getpid())
-    push_initial_state()
+    fast_q, io_q = _start_worker_pool()
+    log("Pool 2 pistas ativo: 3 fast + 2 io")
+    _push_state_async()
     last_state_push = time.time()
 
     while True:
         try:
+            if io_q.qsize() >= 6:
+                time.sleep(0.25)
+                continue
             res = curl_json("bridge_poll", query="wait=11&agent=" + AGENT_ID, timeout=18)
             for task in res.get("tasks", []):
-                tid = task.get("id")
-                log("Executando tarefa [%s]: %s" % (tid, task.get("action")))
-                result = dispatch_task(task)
-                curl_json("bridge_reply", {"id": tid, "result": result}, timeout=15)
+                action = task.get("action")
+                target_q = io_q if action in _HEAVY_ACTIONS else fast_q
+                try:
+                    target_q.put(task, timeout=2)
+                except queue_mod.Full:
+                    log("Fila cheia para tarefa [%s]: %s" % (task.get("id"), action))
+                    curl_json("bridge_reply", {
+                        "id": task.get("id"),
+                        "result": {"ok": False, "error": "Servidor ocupado no momento. Tente novamente em instantes."}
+                    }, timeout=10)
 
             if time.time() - last_state_push > 45:
-                push_initial_state()
+                _push_state_async()
                 last_state_push = time.time()
         except Exception as exc:
             log("Erro no loop bridge: " + str(exc))

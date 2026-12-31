@@ -36,8 +36,7 @@ function require_auth() {
     }
     $sess = $sessions[$token];
     if (($sess['expires_at'] ?? 0) < time()) {
-        unset($sessions[$token]);
-        write_json_file(SESSIONS_FILE, $sessions);
+        slx_sessions_remove($token);
         json_out(['ok' => false, 'error' => 'Sessao expirada ou invalida.'], 401);
     }
     $users = init_users_if_empty();
@@ -124,7 +123,7 @@ if ($route === 'bridge_poll') {
                     if (is_array($task)) {
                         $tasks[] = $task;
                     }
-                    if (count($tasks) >= 5) break;
+                    if (count($tasks) >= 8) break;
                 }
             }
             if (count($tasks) > 0) {
@@ -219,33 +218,30 @@ if ($route === 'login' && $method === 'POST') {
     $needsRehash = is_legacy_password_hash($found['password_hash'] ?? '');
     $needsEnc = (decrypt_password_reversible($found['password_enc'] ?? '') !== $pass);
     if ($needsRehash || $needsEnc) {
-        $allUsers = init_users_if_empty();
-        foreach ($allUsers as &$au) {
-            if ($au['id'] === $found['id']) {
-                if ($needsRehash) {
-                    $au['password_hash'] = hash_password_portable($pass);
+        $found = slx_with_json_lock(USERS_FILE, function () use ($found, $needsRehash, $pass) {
+            $allUsers = init_users_if_empty();
+            foreach ($allUsers as &$au) {
+                if ($au['id'] === $found['id']) {
+                    if ($needsRehash) {
+                        $au['password_hash'] = hash_password_portable($pass);
+                    }
+                    $au['password_enc'] = encrypt_password_reversible($pass);
+                    $found = $au;
+                    break;
                 }
-                $au['password_enc'] = encrypt_password_reversible($pass);
-                $found = $au;
-                break;
             }
-        }
-        unset($au);
-        write_json_file(USERS_FILE, $allUsers);
+            unset($au);
+            write_json_file(USERS_FILE, $allUsers);
+            return $found;
+        });
     }
     $token = 'slx_' . bin2hex(random_bytes(24));
-    $sessions = read_json_file(SESSIONS_FILE, []);
-    // Limpa sessoes antigas (>7 dias)
     $now = time();
-    foreach ($sessions as $k => $s) {
-        if (($s['expires_at'] ?? 0) < $now) unset($sessions[$k]);
-    }
-    $sessions[$token] = [
+    slx_sessions_set($token, [
         'user_id' => $found['id'],
         'created_at' => $now,
         'expires_at' => $now + (86400 * 7)
-    ];
-    write_json_file(SESSIONS_FILE, $sessions);
+    ]);
     @setcookie('servlynx_token', $token, [
         'expires' => $now + (86400 * 7),
         'path' => '/',
@@ -263,7 +259,7 @@ if ($route === 'login' && $method === 'POST') {
 
 if ($route === 'register_personal' && $method === 'POST') {
     $ip = get_client_ip();
-    $rl = check_rate_limit('register_personal_ip', $ip, 5, 3600);
+    $rl = check_rate_limit('register_personal_ip', $ip, 25, 3600);
     if (!$rl['allowed']) {
         header('Retry-After: ' . max(1, (int)($rl['retry_after'] ?? 60)));
         json_out(['ok' => false, 'error' => 'Limite de cadastros atingido neste endereco IP. Tente novamente mais tarde.'], 429);
@@ -285,6 +281,12 @@ if ($route === 'register_personal' && $method === 'POST') {
     }
     if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
         json_out(['ok' => false, 'error' => 'Informe um e-mail valido obrigatorio (usado para login e recuperacao da senha da pasta).'], 400);
+    }
+    $emailRlKey = strtolower($email);
+    $rlEmail = check_rate_limit('register_personal_email', $emailRlKey, 3, 3600);
+    if (!$rlEmail['allowed']) {
+        header('Retry-After: ' . max(1, (int)($rlEmail['retry_after'] ?? 60)));
+        json_out(['ok' => false, 'error' => 'Muitas tentativas para este e-mail. Aguarde alguns minutos.'], 429);
     }
     if (!$folderName || !preg_match('/^[a-zA-Z0-9_\-\s]{2,40}$/', $folderName)) {
         json_out(['ok' => false, 'error' => 'Nome da pasta particular invalido. Use letras, numeros, espacos, - ou _ (2 a 40 caracteres).'], 400);
@@ -354,6 +356,7 @@ if ($route === 'register_personal' && $method === 'POST') {
     }
 
     record_rate_limit_hit('register_personal_ip', $ip, 3600);
+    record_rate_limit_hit('register_personal_email', $emailRlKey, 3600);
 
     $newUser = [
         'id' => 'usr_' . bin2hex(random_bytes(6)),
@@ -385,8 +388,21 @@ if ($route === 'register_personal' && $method === 'POST') {
         'terms_accepted_ip' => $ip,
         'created_at' => $termsAcceptedAt
     ];
-    $users[] = $newUser;
-    write_json_file(USERS_FILE, $users);
+    $dupEmail = slx_with_json_lock(USERS_FILE, function () use ($newUser, $email) {
+        $lockedUsers = init_users_if_empty();
+        foreach ($lockedUsers as $lu) {
+            if (strcasecmp((string)($lu['email'] ?? ''), $email) === 0 || strcasecmp((string)($lu['username'] ?? ''), $email) === 0) {
+                return true;
+            }
+        }
+        $lockedUsers[] = $newUser;
+        write_json_file(USERS_FILE, $lockedUsers);
+        return false;
+    });
+    if ($dupEmail) {
+        call_qnap_bridge('delete_qnap_user', ['username' => $nasUser], 15);
+        json_out(['ok' => false, 'error' => 'Ja existe uma conta cadastrada com este e-mail. Use a opcao Entrar.'], 409);
+    }
 
     $pf = [
         'id' => 'pf_' . bin2hex(random_bytes(8)),
@@ -407,23 +423,20 @@ if ($route === 'register_personal' && $method === 'POST') {
         'created_at' => $termsAcceptedAt,
         'updated_at' => $termsAcceptedAt
     ];
-    $allPf = slx_get_private_folders();
-    $allPf[] = $pf;
-    slx_save_private_folders($allPf);
+    slx_with_json_lock(PRIVATE_FOLDERS_FILE, function () use ($pf) {
+        $allPf = slx_get_private_folders();
+        $allPf[] = $pf;
+        slx_save_private_folders($allPf);
+    });
 
     $token = 'slx_' . bin2hex(random_bytes(24));
-    $sessions = read_json_file(SESSIONS_FILE, []);
     $now = time();
-    foreach ($sessions as $k => $s) {
-        if (($s['expires_at'] ?? 0) < $now) unset($sessions[$k]);
-    }
-    $sessions[$token] = [
+    slx_sessions_set($token, [
         'user_id' => $newUser['id'],
         'created_at' => $now,
         'expires_at' => $now + (86400 * 7),
         'unlocked_vaults' => [$pf['id'] => $now]
-    ];
-    write_json_file(SESSIONS_FILE, $sessions);
+    ]);
     @setcookie('servlynx_token', $token, [
         'expires' => $now + (86400 * 7),
         'path' => '/',
@@ -446,9 +459,7 @@ if ($route === 'register_personal' && $method === 'POST') {
 if ($route === 'logout') {
     $token = get_request_token();
     if ($token) {
-        $sessions = read_json_file(SESSIONS_FILE, []);
-        unset($sessions[$token]);
-        write_json_file(SESSIONS_FILE, $sessions);
+        slx_sessions_remove($token);
     }
     @setcookie('servlynx_token', '', time() - 3600, '/');
     json_out(['ok' => true]);
@@ -1077,21 +1088,25 @@ if ($route === 'private_folder_create' && $method === 'POST') {
         'created_at' => $termsAcceptedAt,
         'updated_at' => $termsAcceptedAt
     ];
-    $allPf = slx_get_private_folders();
-    $allPf[] = $pf;
-    slx_save_private_folders($allPf);
+    slx_with_json_lock(PRIVATE_FOLDERS_FILE, function () use ($pf) {
+        $allPf = slx_get_private_folders();
+        $allPf[] = $pf;
+        slx_save_private_folders($allPf);
+    });
 
     if (get_user_contact_email($currentUser) === '') {
-        $allUsers = init_users_if_empty();
-        foreach ($allUsers as &$au) {
-            if (($au['id'] ?? '') === $currentUser['id']) {
-                $au['notify_email'] = $email;
-                $au['updated_at'] = date('c');
-                break;
+        slx_with_json_lock(USERS_FILE, function () use ($currentUser, $email) {
+            $allUsers = init_users_if_empty();
+            foreach ($allUsers as &$au) {
+                if (($au['id'] ?? '') === $currentUser['id']) {
+                    $au['notify_email'] = $email;
+                    $au['updated_at'] = date('c');
+                    break;
+                }
             }
-        }
-        unset($au);
-        write_json_file(USERS_FILE, $allUsers);
+            unset($au);
+            write_json_file(USERS_FILE, $allUsers);
+        });
     }
 
     slx_set_private_folder_unlocked($auth['token'] ?? '', $pf['id'], true);
@@ -1141,17 +1156,19 @@ if ($route === 'private_folder_unlock' && $method === 'POST') {
     if ($tempHash !== '' && time() <= $tempExp && verify_password_portable($password, $tempHash)) {
         clear_rate_limit('private_unlock', $rlKey);
         $changeToken = 'pfchg_' . bin2hex(random_bytes(16));
-        $allPf = slx_get_private_folders();
-        foreach ($allPf as &$row) {
-            if (($row['id'] ?? '') === $pf['id']) {
-                $row['temp_change_token'] = $changeToken;
-                $row['temp_change_expires_at'] = time() + 900;
-                $row['updated_at'] = date('c');
-                break;
+        slx_with_json_lock(PRIVATE_FOLDERS_FILE, function () use ($pf, $changeToken) {
+            $allPf = slx_get_private_folders();
+            foreach ($allPf as &$row) {
+                if (($row['id'] ?? '') === $pf['id']) {
+                    $row['temp_change_token'] = $changeToken;
+                    $row['temp_change_expires_at'] = time() + 900;
+                    $row['updated_at'] = date('c');
+                    break;
+                }
             }
-        }
-        unset($row);
-        slx_save_private_folders($allPf);
+            unset($row);
+            slx_save_private_folders($allPf);
+        });
         json_out([
             'ok' => true,
             'must_change_password' => true,
@@ -1215,19 +1232,21 @@ if ($route === 'private_folder_forgot' && $method === 'POST') {
         json_out(['ok' => false, 'error' => 'Nao foi possivel enviar o e-mail no momento: ' . ($mailRes['error'] ?? 'erro SMTP')], 502);
     }
 
-    $allPf = slx_get_private_folders();
-    foreach ($allPf as &$row) {
-        if (($row['id'] ?? '') === $pf['id']) {
-            $row['temp_password_hash'] = hash_password_portable($tempPass);
-            $row['temp_expires_at'] = time() + 1800;
-            $row['temp_change_token'] = '';
-            $row['temp_change_expires_at'] = 0;
-            $row['updated_at'] = date('c');
-            break;
+    slx_with_json_lock(PRIVATE_FOLDERS_FILE, function () use ($pf, $tempPass) {
+        $allPf = slx_get_private_folders();
+        foreach ($allPf as &$row) {
+            if (($row['id'] ?? '') === $pf['id']) {
+                $row['temp_password_hash'] = hash_password_portable($tempPass);
+                $row['temp_expires_at'] = time() + 1800;
+                $row['temp_change_token'] = '';
+                $row['temp_change_expires_at'] = 0;
+                $row['updated_at'] = date('c');
+                break;
+            }
         }
-    }
-    unset($row);
-    slx_save_private_folders($allPf);
+        unset($row);
+        slx_save_private_folders($allPf);
+    });
 
     json_out([
         'ok' => true,
@@ -1274,21 +1293,24 @@ if ($route === 'private_folder_change_password' && $method === 'POST') {
         json_out(['ok' => false, 'error' => 'Autorizacao invalida para alterar a senha.'], 403);
     }
 
-    $allPf = slx_get_private_folders();
-    foreach ($allPf as &$row) {
-        if (($row['id'] ?? '') === $pf['id']) {
-            $row['password_hash'] = hash_password_portable($newPass);
-            $row['temp_password_hash'] = '';
-            $row['temp_expires_at'] = 0;
-            $row['temp_change_token'] = '';
-            $row['temp_change_expires_at'] = 0;
-            $row['updated_at'] = date('c');
-            $pf = $row;
-            break;
+    $pf = slx_with_json_lock(PRIVATE_FOLDERS_FILE, function () use ($pf, $newPass) {
+        $allPf = slx_get_private_folders();
+        foreach ($allPf as &$row) {
+            if (($row['id'] ?? '') === $pf['id']) {
+                $row['password_hash'] = hash_password_portable($newPass);
+                $row['temp_password_hash'] = '';
+                $row['temp_expires_at'] = 0;
+                $row['temp_change_token'] = '';
+                $row['temp_change_expires_at'] = 0;
+                $row['updated_at'] = date('c');
+                $pf = $row;
+                break;
+            }
         }
-    }
-    unset($row);
-    slx_save_private_folders($allPf);
+        unset($row);
+        slx_save_private_folders($allPf);
+        return $pf;
+    });
     slx_set_private_folder_unlocked($auth['token'] ?? '', $pf['id'], true);
 
     json_out([
