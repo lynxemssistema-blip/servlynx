@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Segoe+UI:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=1.0.21" />
+  <link rel="stylesheet" href="styles.css?v=1.0.22" />
 </head>
 <body>
   <!-- ==================== TELA DE LOGIN ==================== -->
@@ -86,8 +86,8 @@
         <button id="btnConnectQnap" class="btn-connect-qnap" type="button" title="Conectar ao QNAP NAS e sincronizar pastas">
           <span>🔌</span><span class="btn-connect-lbl">Conectar ao QNAP</span>
         </button>
-        <button id="btnOpenDriveModal" class="btn-ghost-sm hide-xs" type="button" title="Instalar Drive de Rede no PC (Abrir/Salvar) ou App">
-          💿 <span class="hide-sm">Instalar Drive</span>
+        <button id="btnOpenDriveModal" class="btn-ghost-sm" type="button" title="Instalar no PC (Windows) ou no Celular (Android / iPhone)">
+          📲 <span class="hide-sm">Instalar PC / Celular</span>
         </button>
         <button id="btnOpenSyncModal" class="btn-ghost-sm hide-xs" type="button" title="Sincronizar pastas entre seu PC / Celular e o QNAP">
           🔄 <span class="hide-sm">Sincronizar</span>
@@ -123,6 +123,7 @@
           <div id="newDropdown" class="dropdown-menu hidden">
             <button class="dd-item" data-new="folder" type="button"><span class="dd-ico">📁</span> Nova Pasta</button>
             <button class="dd-item" data-new="file" type="button"><span class="dd-ico">📄</span> Novo Arquivo de Texto</button>
+            <button class="dd-item" data-new="private-folder" id="btnNewPrivateFolderDd" type="button"><span class="dd-ico">🔒</span> Minha Pasta Privada (com Senha)</button>
             <div class="dd-sep admin-only"></div>
             <button class="dd-item admin-only" data-new="share" type="button"><span class="dd-ico">🗄️</span> Novo Compartilhamento QNAP</button>
             <button class="dd-item admin-only" data-new="subdir-share" type="button"><span class="dd-ico">🤝</span> Compartilhar Subdiretório</button>
@@ -219,10 +220,19 @@
             <span class="side-ico">🔌</span><span>Conectar ao QNAP</span>
           </button>
           <button class="side-item" id="btnSideDrive" type="button">
-            <span class="side-ico">💿</span><span>Instalar Drive no PC</span>
+            <span class="side-ico">📲</span><span>Instalar no PC ou Celular</span>
+          </button>
+          <button class="side-item" id="btnSideSync" type="button">
+            <span class="side-ico">🔄</span><span>Sincronizar Pastas (PC / Celular)</span>
+          </button>
+          <button class="side-item" id="btnSidePrivateFolder" type="button">
+            <span class="side-ico">🔒</span><span>Minha Pasta Privada (com Senha)</span>
           </button>
           <button class="side-item" id="btnSideTutorialVideo" type="button">
             <span class="side-ico">🎬</span><span>Vídeo: Como Instalar Drive</span>
+          </button>
+          <button class="side-item" id="btnSideManualPdf" type="button">
+            <span class="side-ico">📄</span><span>Manual do Usuário (PDF)</span>
           </button>
           <button class="side-item" id="btnSideUpload" type="button">
             <span class="side-ico">⬆️</span><span>Enviar Fotos do Celular</span>
@@ -312,7 +322,8 @@
             <div class="drive-hero-actions">
               <button id="btnHeroConnect" class="btn-primary btn-sm-pill" type="button">🔌 Conectar ao QNAP</button>
               <button id="btnHeroUpload" class="btn-secondary btn-sm-pill" type="button">⬆️ Enviar Fotos</button>
-              <button id="btnHeroInstallDrive" class="btn-secondary btn-sm-pill" type="button">💿 Instalar Drive no PC</button>
+              <button id="btnHeroInstallDrive" class="btn-secondary btn-sm-pill" type="button">📲 Instalar no PC / Celular</button>
+              <button id="btnHeroPrivateFolder" class="btn-secondary btn-sm-pill" type="button">🔒 Criar Pasta Privada</button>
               <button id="btnHeroAdminPanel" class="btn-admin-panel btn-sm-pill admin-only hidden" type="button">🛡️ Painel Admin QNAP</button>
             </div>
           </div>
@@ -589,6 +600,6 @@
   <!-- ==================== TOASTS ==================== -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="app.js?v=1.0.21"></script>
+  <script src="app.js?v=1.0.22"></script>
 </body>
 </html>

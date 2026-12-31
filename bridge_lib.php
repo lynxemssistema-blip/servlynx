@@ -25,6 +25,7 @@ define('RATE_LIMIT_FILE', DATA_DIR . '/rate_limit.json');
 define('DAV_LOCKS_FILE', DATA_DIR . '/dav_locks.json');
 define('SYNC_DEVICES_FILE', DATA_DIR . '/sync_devices.json');
 define('SYNC_TICKETS_FILE', DATA_DIR . '/sync_tickets.json');
+define('PRIVATE_FOLDERS_FILE', DATA_DIR . '/private_folders.json');
 
 function slx_secret($key, $envName = '') {
     static $cfg = null;
@@ -395,9 +396,100 @@ function get_inherited_path_mode($user, $path) {
     return 'none';
 }
 
-function get_direct_path_mode($user, $path) {
-    if (($user['role'] ?? '') === 'admin' || is_master_admin_user($user)) return 'rw';
+function slx_get_private_folders() {
+    $list = read_json_file(PRIVATE_FOLDERS_FILE, []);
+    return is_array($list) ? array_values($list) : [];
+}
+
+function slx_save_private_folders(array $list) {
+    return write_json_file(PRIVATE_FOLDERS_FILE, array_values($list));
+}
+
+function slx_is_reserved_private_share_name($name) {
+    $low = strtolower(trim((string)$name));
+    $reserved = [
+        'public', 'web', 'download', 'multimedia', 'homes', 'home',
+        'servidor eco', 'backup_servidor_eco', 'lynx', 'musica',
+        'recordings', 'usb', 'printers', 'global'
+    ];
+    return in_array($low, $reserved, true);
+}
+
+function slx_find_private_folder_by_share($shareName) {
+    $target = strtolower(trim((string)$shareName));
+    if ($target === '') return null;
+    foreach (slx_get_private_folders() as $pf) {
+        if (strtolower(trim((string)($pf['share_name'] ?? ''))) === $target) {
+            return $pf;
+        }
+    }
+    return null;
+}
+
+function slx_find_private_folder_for_path($path) {
     $norm = normalize_rel_path($path);
+    if ($norm === '/') return null;
+    $segs = explode('/', ltrim($norm, '/'));
+    $first = $segs[0] ?? '';
+    return slx_find_private_folder_by_share($first);
+}
+
+function slx_get_user_private_folder($userId) {
+    $uid = trim((string)$userId);
+    if ($uid === '') return null;
+    foreach (slx_get_private_folders() as $pf) {
+        if (($pf['owner_user_id'] ?? '') === $uid) {
+            return $pf;
+        }
+    }
+    return null;
+}
+
+function slx_mask_email($email) {
+    $email = trim((string)$email);
+    if ($email === '' || strpos($email, '@') === false) return '';
+    list($local, $domain) = explode('@', $email, 2);
+    $len = strlen($local);
+    if ($len <= 2) {
+        $masked = substr($local, 0, 1) . '***';
+    } else {
+        $masked = substr($local, 0, 2) . str_repeat('*', min(5, max(2, $len - 2)));
+    }
+    return $masked . '@' . $domain;
+}
+
+function slx_is_private_folder_unlocked($sessionToken, $pfId) {
+    $tok = trim((string)$sessionToken);
+    $id = trim((string)$pfId);
+    if ($tok === '' || $id === '') return false;
+    $sessions = read_json_file(SESSIONS_FILE, []);
+    return !empty($sessions[$tok]['unlocked_vaults'][$id]);
+}
+
+function slx_set_private_folder_unlocked($sessionToken, $pfId, $unlocked = true) {
+    $tok = trim((string)$sessionToken);
+    $id = trim((string)$pfId);
+    if ($tok === '' || $id === '') return false;
+    $sessions = read_json_file(SESSIONS_FILE, []);
+    if (!isset($sessions[$tok]) || !is_array($sessions[$tok])) return false;
+    if (!isset($sessions[$tok]['unlocked_vaults']) || !is_array($sessions[$tok]['unlocked_vaults'])) {
+        $sessions[$tok]['unlocked_vaults'] = [];
+    }
+    if ($unlocked) {
+        $sessions[$tok]['unlocked_vaults'][$id] = time();
+    } else {
+        unset($sessions[$tok]['unlocked_vaults'][$id]);
+    }
+    return write_json_file(SESSIONS_FILE, $sessions);
+}
+
+function get_direct_path_mode($user, $path) {
+    $norm = normalize_rel_path($path);
+    $pf = slx_find_private_folder_for_path($norm);
+    if ($pf !== null) {
+        return (($user['id'] ?? '') === ($pf['owner_user_id'] ?? '')) ? 'rw' : 'none';
+    }
+    if (($user['role'] ?? '') === 'admin' || is_master_admin_user($user)) return 'rw';
     if ($norm === '/') return 'none';
     $pa = normalize_user_path_access($user['path_access'] ?? []);
     if (isset($pa[$norm])) {
@@ -427,16 +519,30 @@ function has_allowed_descendant($user, $path) {
 }
 
 function get_effective_path_mode($user, $path) {
+    $norm = normalize_rel_path($path);
+    $pf = slx_find_private_folder_for_path($norm);
+    if ($pf !== null) {
+        return (($user['id'] ?? '') === ($pf['owner_user_id'] ?? '')) ? 'rw' : 'none';
+    }
     if (($user['role'] ?? '') === 'admin' || is_master_admin_user($user)) return 'rw';
-    $direct = get_direct_path_mode($user, $path);
+    $direct = get_direct_path_mode($user, $norm);
     if ($direct !== 'none') return $direct;
-    if (has_allowed_descendant($user, $path)) return 'traverse';
+    if (has_allowed_descendant($user, $norm)) return 'traverse';
     return 'none';
 }
 
 function is_path_allowed($user, $path, $requireMode = 'read') {
-    if (($user['role'] ?? '') === 'admin' || is_master_admin_user($user)) return true;
     $norm = normalize_rel_path($path);
+    $pf = slx_find_private_folder_for_path($norm);
+    if ($pf !== null) {
+        $isOwner = (($user['id'] ?? '') === ($pf['owner_user_id'] ?? ''));
+        if (!$isOwner) return false;
+        if ($requireMode === 'delete' && strcasecmp($norm, '/' . ($pf['share_name'] ?? '')) === 0) {
+            return false;
+        }
+        return in_array($requireMode, ['list', 'read', 'write', 'delete'], true);
+    }
+    if (($user['role'] ?? '') === 'admin' || is_master_admin_user($user)) return true;
     $eff = get_effective_path_mode($user, $norm);
     if ($requireMode === 'list') {
         return in_array($eff, ['rw', 'ro', 'traverse'], true);
@@ -466,8 +572,13 @@ function is_path_allowed($user, $path, $requireMode = 'read') {
 }
 
 function is_parent_writable($user, $path) {
-    if (($user['role'] ?? '') === 'admin' || is_master_admin_user($user)) return true;
     $norm = normalize_rel_path($path);
+    $pf = slx_find_private_folder_for_path($norm);
+    if ($pf !== null) {
+        if (($user['id'] ?? '') !== ($pf['owner_user_id'] ?? '')) return false;
+        return strcasecmp($norm, '/' . ($pf['share_name'] ?? '')) !== 0;
+    }
+    if (($user['role'] ?? '') === 'admin' || is_master_admin_user($user)) return true;
     if ($norm === '/') return false;
     $parent = normalize_rel_path(dirname($norm));
     if ($parent === '/') return false;
@@ -717,19 +828,33 @@ function revoke_user_sessions($userId, $keepToken = '') {
     return $removed;
 }
 
-function filter_items_for_user($user, $path, $items) {
+function filter_items_for_user($user, $path, $items, $sessionToken = '') {
     $norm = normalize_rel_path($path);
     $isAdmin = (($user['role'] ?? '') === 'admin' || is_master_admin_user($user));
     $filtered = [];
     foreach ($items as $it) {
         $name = (string)($it['name'] ?? '');
         if ($name === '') continue;
+        $itemPath = normalize_rel_path(($norm === '/' ? '' : $norm) . '/' . $name);
+        $pf = slx_find_private_folder_for_path($itemPath);
+        if ($pf !== null) {
+            if (($user['id'] ?? '') !== ($pf['owner_user_id'] ?? '')) {
+                continue; // Oculto de todos os outros usuarios (inclusive admin no portal)
+            }
+            $it['access_mode'] = 'rw';
+            if ($norm === '/' && strcasecmp($name, (string)($pf['share_name'] ?? '')) === 0) {
+                $it['is_private'] = true;
+                $it['private_id'] = (string)($pf['id'] ?? '');
+                $it['private_locked'] = ($sessionToken !== '') ? !slx_is_private_folder_unlocked($sessionToken, $pf['id'] ?? '') : true;
+            }
+            $filtered[] = $it;
+            continue;
+        }
         if ($isAdmin) {
             $it['access_mode'] = 'rw';
             $filtered[] = $it;
             continue;
         }
-        $itemPath = normalize_rel_path(($norm === '/' ? '' : $norm) . '/' . $name);
         $eff = get_effective_path_mode($user, $itemPath);
         if ($eff === 'rw' || $eff === 'ro' || (!empty($it['is_dir']) && $eff === 'traverse')) {
             $it['access_mode'] = $eff;

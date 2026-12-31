@@ -52,6 +52,36 @@ function require_auth() {
     json_out(['ok' => false, 'error' => 'Usuario nao encontrado.'], 401);
 }
 
+function assert_private_folder_unlocked($user, $token, $path) {
+    $pf = slx_find_private_folder_for_path($path);
+    if ($pf === null) return;
+    if (($user['id'] ?? '') !== ($pf['owner_user_id'] ?? '')) {
+        json_out(['ok' => false, 'error' => 'Acesso negado: pasta privada de outro usuario.'], 403);
+    }
+    if (!slx_is_private_folder_unlocked($token, $pf['id'] ?? '')) {
+        json_out([
+            'ok' => false,
+            'private_locked' => true,
+            'private_id' => (string)($pf['id'] ?? ''),
+            'share_name' => (string)($pf['share_name'] ?? ''),
+            'masked_email' => slx_mask_email($pf['email'] ?? get_user_contact_email($user)),
+            'error' => 'Esta pasta privada esta bloqueada. Digite a senha da pasta para abrir.'
+        ], 423);
+    }
+}
+
+function slx_format_private_folder_public(array $pf, string $token, array $user): array {
+    $share = (string)($pf['share_name'] ?? '');
+    return [
+        'id' => (string)($pf['id'] ?? ''),
+        'share_name' => $share,
+        'path' => '/' . $share,
+        'locked' => !slx_is_private_folder_unlocked($token, $pf['id'] ?? ''),
+        'masked_email' => slx_mask_email($pf['email'] ?? get_user_contact_email($user)),
+        'created_at' => (string)($pf['created_at'] ?? '')
+    ];
+}
+
 // ==================== COMUNICACAO COM A PONTE QNAP ====================
 function verify_bridge_secret() {
     $sec = $_SERVER['HTTP_X_BRIDGE_SECRET'] ?? ($_GET['secret'] ?? '');
@@ -587,6 +617,9 @@ if ($route === 'sync_pair_device' && $method === 'POST') {
         $tokenUsed = $authCtx['token'];
         $rawPaths = slx_parse_sync_paths_input($body['paths'] ?? []);
         $folders = slx_validate_sync_folders($pairUser, $rawPaths);
+        foreach ($folders as $vf) {
+            assert_private_folder_unlocked($pairUser, $tokenUsed, $vf['path']);
+        }
     }
 
     $devId = strtoupper(trim((string)($body['device_id'] ?? '')));
@@ -685,7 +718,11 @@ if ($route === 'update_profile' && $method === 'POST') {
                 $u['phone'] = trim((string)$body['phone']);
             }
             if (array_key_exists('notify_email', $body)) {
-                $u['notify_email'] = trim((string)$body['notify_email']);
+                $candNotify = trim((string)$body['notify_email']);
+                if ($candNotify !== '' && !filter_var($candNotify, FILTER_VALIDATE_EMAIL)) {
+                    json_out(['ok' => false, 'error' => 'Informe um e-mail de notificacao valido.'], 400);
+                }
+                $u['notify_email'] = $candNotify;
             }
             if ($newPass !== '') {
                 $u['password_hash'] = hash_password_portable($newPass);
@@ -730,7 +767,7 @@ if ($route === 'connect_qnap') {
     $state = read_json_file(STATE_FILE, []);
     $shares = [];
     if (!empty($dirRes['ok'])) {
-        $shares = filter_items_for_user($currentUser, '/', $dirRes['items'] ?? []);
+        $shares = filter_items_for_user($currentUser, '/', $dirRes['items'] ?? [], $auth['token'] ?? '');
         $state['last_heartbeat'] = time();
         $state['root_items'] = $dirRes['items'] ?? ($state['root_items'] ?? []);
         if (!empty($stRes['ok']) && !empty($stRes['status'])) {
@@ -764,6 +801,319 @@ if ($route === 'tutorial_video') {
     }
     $inline = empty($_GET['download']);
     serve_file_with_range($videoPath, 'video/mp4', 'Tutorial_Instalar_Drive_ServLynx.mp4', $inline, false);
+}
+
+if ($route === 'user_manual_pdf') {
+    $pdfPath = DATA_DIR . '/Manual_Usuario_Drive_Y_ServLynx.pdf';
+    if (!file_exists($pdfPath)) {
+        json_out(['ok' => false, 'error' => 'Manual em PDF ainda nao publicado.'], 404);
+    }
+    $inline = empty($_GET['download']);
+    serve_file_with_range($pdfPath, 'application/pdf', 'Manual_Usuario_Drive_Y_ServLynx.pdf', $inline, false);
+}
+
+// ==================== PASTA PRIVADA DO USUARIO (RAIZ DO QNAP, COM SENHA) ====================
+if ($route === 'private_folder_status') {
+    $pf = slx_get_user_private_folder($currentUser['id']);
+    json_out([
+        'ok' => true,
+        'has_folder' => ($pf !== null),
+        'folder' => ($pf !== null) ? slx_format_private_folder_public($pf, $auth['token'] ?? '', $currentUser) : null,
+        'user_contact_email' => get_user_contact_email($currentUser)
+    ]);
+}
+
+if ($route === 'private_folder_create' && $method === 'POST') {
+    $existing = slx_get_user_private_folder($currentUser['id']);
+    if ($existing !== null) {
+        json_out(['ok' => false, 'error' => 'Voce ja possui uma pasta privada criada (' . ($existing['share_name'] ?? '') . '). Voce pode criar quantas subpastas quiser dentro dela!'], 409);
+    }
+    $body = get_json_body();
+    $name = trim((string)($body['name'] ?? ''));
+    $email = trim((string)($body['email'] ?? get_user_contact_email($currentUser)));
+    $password = (string)($body['password'] ?? '');
+    $confirm = (string)($body['confirm_password'] ?? '');
+
+    if (!$name || !preg_match('/^[a-zA-Z0-9_\-\s]{2,40}$/', $name)) {
+        json_out(['ok' => false, 'error' => 'Nome da pasta invalido. Use apenas letras, numeros, espacos, - ou _ (2 a 40 caracteres).'], 400);
+    }
+    if (slx_is_reserved_private_share_name($name)) {
+        json_out(['ok' => false, 'error' => 'Este nome de pasta e reservado pelo sistema. Escolha outro nome.'], 400);
+    }
+    if (slx_find_private_folder_by_share($name) !== null) {
+        json_out(['ok' => false, 'error' => 'Ja existe uma pasta com este nome na raiz do QNAP. Escolha outro nome.'], 409);
+    }
+    if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        json_out(['ok' => false, 'error' => 'Informe um e-mail valido obrigatorio (usado para enviar senha temporaria se voce esquecer a senha da pasta).'], 400);
+    }
+    if (strlen($password) < 6) {
+        json_out(['ok' => false, 'error' => 'A senha da pasta privada deve ter no minimo 6 caracteres.'], 400);
+    }
+    if ($confirm !== $password) {
+        json_out(['ok' => false, 'error' => 'A confirmacao da senha nao confere.'], 400);
+    }
+
+    $nasUser = trim((string)($currentUser['nas_username'] ?? ''));
+    if ($nasUser === '') {
+        $nasUser = derive_qnap_username('', (string)($currentUser['email'] ?? ''), (string)($currentUser['name'] ?? ''), is_master_admin_user($currentUser));
+    }
+    if ($nasUser === '') {
+        $nasUser = 'usr_' . substr(preg_replace('/[^a-z0-9]/i', '', (string)$currentUser['id']), -8);
+    }
+
+    $qnapRes = call_qnap_bridge('create_private_share', [
+        'name' => $name,
+        'nas_username' => $nasUser,
+        'comment' => 'Pasta Privada - ' . ($currentUser['name'] ?? $nasUser)
+    ], 25);
+    if (empty($qnapRes['ok'])) {
+        json_out(['ok' => false, 'error' => $qnapRes['error'] ?? 'Falha ao criar pasta privada no QNAP.'], 400);
+    }
+
+    $pf = [
+        'id' => 'pf_' . bin2hex(random_bytes(8)),
+        'owner_user_id' => (string)$currentUser['id'],
+        'owner_name' => (string)($currentUser['name'] ?? ''),
+        'nas_username' => $nasUser,
+        'share_name' => $name,
+        'email' => $email,
+        'password_hash' => hash_password_portable($password),
+        'temp_password_hash' => '',
+        'temp_expires_at' => 0,
+        'temp_change_token' => '',
+        'temp_change_expires_at' => 0,
+        'created_at' => date('c'),
+        'updated_at' => date('c')
+    ];
+    $allPf = slx_get_private_folders();
+    $allPf[] = $pf;
+    slx_save_private_folders($allPf);
+
+    if (get_user_contact_email($currentUser) === '') {
+        $allUsers = init_users_if_empty();
+        foreach ($allUsers as &$au) {
+            if (($au['id'] ?? '') === $currentUser['id']) {
+                $au['notify_email'] = $email;
+                $au['updated_at'] = date('c');
+                break;
+            }
+        }
+        unset($au);
+        write_json_file(USERS_FILE, $allUsers);
+    }
+
+    slx_set_private_folder_unlocked($auth['token'] ?? '', $pf['id'], true);
+    invalidate_dir_cache('/');
+    json_out([
+        'ok' => true,
+        'folder' => slx_format_private_folder_public($pf, $auth['token'] ?? '', $currentUser),
+        'message' => 'Pasta privada criada com sucesso! Somente voce tem acesso.'
+    ]);
+}
+
+if ($route === 'private_folder_unlock' && $method === 'POST') {
+    $ip = get_client_ip();
+    $rlKey = $ip . '|' . (string)$currentUser['id'];
+    $rl = check_rate_limit('private_unlock', $rlKey, 10, 900);
+    if (!$rl['allowed']) {
+        header('Retry-After: ' . max(1, (int)$rl['retry_after']));
+        json_out(['ok' => false, 'error' => 'Muitas tentativas na pasta privada. Aguarde alguns minutos.'], 429);
+    }
+    $body = get_json_body();
+    $password = (string)($body['password'] ?? '');
+    if ($password === '') {
+        json_out(['ok' => false, 'error' => 'Digite a senha da pasta privada.'], 400);
+    }
+    $pf = slx_get_user_private_folder($currentUser['id']);
+    if ($pf === null) {
+        json_out(['ok' => false, 'error' => 'Voce ainda nao possui pasta privada cadastrada.'], 404);
+    }
+    $reqShare = trim((string)($body['share_name'] ?? ''));
+    if ($reqShare !== '' && strcasecmp($reqShare, (string)($pf['share_name'] ?? '')) !== 0) {
+        json_out(['ok' => false, 'error' => 'Acesso negado: pasta privada de outro usuario.'], 403);
+    }
+
+    if (verify_password_portable($password, $pf['password_hash'] ?? '')) {
+        clear_rate_limit('private_unlock', $rlKey);
+        slx_set_private_folder_unlocked($auth['token'] ?? '', $pf['id'], true);
+        json_out([
+            'ok' => true,
+            'unlocked' => true,
+            'path' => '/' . ($pf['share_name'] ?? ''),
+            'folder' => slx_format_private_folder_public($pf, $auth['token'] ?? '', $currentUser)
+        ]);
+    }
+
+    $tempHash = (string)($pf['temp_password_hash'] ?? '');
+    $tempExp = (int)($pf['temp_expires_at'] ?? 0);
+    if ($tempHash !== '' && time() <= $tempExp && verify_password_portable($password, $tempHash)) {
+        clear_rate_limit('private_unlock', $rlKey);
+        $changeToken = 'pfchg_' . bin2hex(random_bytes(16));
+        $allPf = slx_get_private_folders();
+        foreach ($allPf as &$row) {
+            if (($row['id'] ?? '') === $pf['id']) {
+                $row['temp_change_token'] = $changeToken;
+                $row['temp_change_expires_at'] = time() + 900;
+                $row['updated_at'] = date('c');
+                break;
+            }
+        }
+        unset($row);
+        slx_save_private_folders($allPf);
+        json_out([
+            'ok' => true,
+            'must_change_password' => true,
+            'change_token' => $changeToken,
+            'share_name' => (string)($pf['share_name'] ?? ''),
+            'message' => 'Senha temporaria aceita! Defina agora sua nova senha definitiva para continuar.'
+        ]);
+    }
+
+    record_rate_limit_hit('private_unlock', $rlKey, 900);
+    json_out(['ok' => false, 'error' => 'Senha da pasta privada incorreta.'], 401);
+}
+
+if ($route === 'private_folder_forgot' && $method === 'POST') {
+    $ip = get_client_ip();
+    $rlKey = $ip . '|' . (string)$currentUser['id'];
+    $rl = check_rate_limit('private_forgot', $rlKey, 4, 900);
+    if (!$rl['allowed']) {
+        header('Retry-After: ' . max(1, (int)$rl['retry_after']));
+        json_out(['ok' => false, 'error' => 'Muitas solicitacoes de senha temporaria. Aguarde alguns minutos.'], 429);
+    }
+    $pf = slx_get_user_private_folder($currentUser['id']);
+    if ($pf === null) {
+        json_out(['ok' => false, 'error' => 'Voce ainda nao possui pasta privada cadastrada.'], 404);
+    }
+    $toEmail = trim((string)($pf['email'] ?? ''));
+    if (!filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+        $toEmail = get_user_contact_email($currentUser);
+    }
+    if (!filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+        json_out(['ok' => false, 'error' => 'Nenhum e-mail valido cadastrado para recuperacao. Contate o administrador.'], 400);
+    }
+
+    record_rate_limit_hit('private_forgot', $rlKey, 900);
+    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    $randCode = '';
+    for ($i = 0; $i < 6; $i++) {
+        $randCode .= $alphabet[random_int(0, strlen($alphabet) - 1)];
+    }
+    $tempPass = 'SLX-' . $randCode;
+
+    $userName = htmlspecialchars((string)($currentUser['name'] ?? 'Usuario'), ENT_QUOTES, 'UTF-8');
+    $shareEsc = htmlspecialchars((string)($pf['share_name'] ?? 'Pasta Privada'), ENT_QUOTES, 'UTF-8');
+    $passEsc = htmlspecialchars($tempPass, ENT_QUOTES, 'UTF-8');
+    $html = '<div style="font-family:Segoe UI,Arial,sans-serif;background:#f3f4f8;padding:24px;color:#0f172a">'
+        . '<div style="max-width:560px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #e2e8f0;overflow:hidden">'
+        . '<div style="background:#0067c0;color:#fff;padding:16px 22px"><h2 style="margin:0;font-size:18px">🔒 Senha Temporária — Pasta Privada ServLynx</h2></div>'
+        . '<div style="padding:20px 22px;font-size:14px;line-height:1.55">'
+        . "<p style=\"margin-top:0\">Olá, <strong>{$userName}</strong>!</p>"
+        . "<p>Você solicitou a redefinição de senha da sua pasta privada <strong>{$shareEsc}</strong>.</p>"
+        . '<div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:14px;text-align:center;margin:16px 0">'
+        . '<div style="font-size:12px;color:#1e40af;margin-bottom:4px">Sua senha temporária (válida por 30 minutos):</div>'
+        . "<div style=\"font-size:24px;font-weight:800;letter-spacing:2px;font-family:Consolas,monospace;color:#0f172a\">{$passEsc}</div>"
+        . '</div>'
+        . '<p style="font-size:13px;color:#334155"><strong>Como usar:</strong> volte ao ServLynx (você continua logado), clique na sua pasta privada e digite essa senha temporária. O app vai abrir <strong>somente a tela para criar sua nova senha definitiva</strong> e liberar sua pasta imediatamente.</p>'
+        . '<p style="margin:14px 0 0;font-size:12px;color:#64748b">Se você não pediu essa redefinição, ignore este e-mail: sua senha atual continua valendo.</p>'
+        . '</div></div></div>';
+
+    $mailRes = send_servlynx_email($toEmail, 'Senha Temporária da Pasta Privada — ServLynx', $html);
+    if (empty($mailRes['ok'])) {
+        json_out(['ok' => false, 'error' => 'Nao foi possivel enviar o e-mail no momento: ' . ($mailRes['error'] ?? 'erro SMTP')], 502);
+    }
+
+    $allPf = slx_get_private_folders();
+    foreach ($allPf as &$row) {
+        if (($row['id'] ?? '') === $pf['id']) {
+            $row['temp_password_hash'] = hash_password_portable($tempPass);
+            $row['temp_expires_at'] = time() + 1800;
+            $row['temp_change_token'] = '';
+            $row['temp_change_expires_at'] = 0;
+            $row['updated_at'] = date('c');
+            break;
+        }
+    }
+    unset($row);
+    slx_save_private_folders($allPf);
+
+    json_out([
+        'ok' => true,
+        'masked_email' => slx_mask_email($toEmail),
+        'message' => 'Senha temporaria enviada para ' . slx_mask_email($toEmail) . '! Digite-a no campo de senha da pasta.'
+    ]);
+}
+
+if ($route === 'private_folder_change_password' && $method === 'POST') {
+    $body = get_json_body();
+    $newPass = (string)($body['new_password'] ?? '');
+    $confirm = (string)($body['confirm_password'] ?? '');
+    $changeToken = trim((string)($body['change_token'] ?? ''));
+    $currentPass = (string)($body['current_password'] ?? '');
+
+    if (strlen($newPass) < 6) {
+        json_out(['ok' => false, 'error' => 'A nova senha da pasta privada deve ter no minimo 6 caracteres.'], 400);
+    }
+    if ($confirm !== $newPass) {
+        json_out(['ok' => false, 'error' => 'A confirmacao da nova senha nao confere.'], 400);
+    }
+    $pf = slx_get_user_private_folder($currentUser['id']);
+    if ($pf === null) {
+        json_out(['ok' => false, 'error' => 'Pasta privada nao encontrada.'], 404);
+    }
+
+    $authorized = false;
+    if ($changeToken !== '') {
+        $storedTok = (string)($pf['temp_change_token'] ?? '');
+        $storedExp = (int)($pf['temp_change_expires_at'] ?? 0);
+        if ($storedTok !== '' && time() <= $storedExp && hash_equals($storedTok, $changeToken)) {
+            $authorized = true;
+        } else {
+            json_out(['ok' => false, 'error' => 'Sessao de troca de senha expirada. Solicite uma nova senha temporaria.'], 403);
+        }
+    } else {
+        if ($currentPass === '' || !verify_password_portable($currentPass, $pf['password_hash'] ?? '')) {
+            json_out(['ok' => false, 'error' => 'Senha atual da pasta privada incorreta.'], 401);
+        }
+        $authorized = true;
+    }
+
+    if (!$authorized) {
+        json_out(['ok' => false, 'error' => 'Autorizacao invalida para alterar a senha.'], 403);
+    }
+
+    $allPf = slx_get_private_folders();
+    foreach ($allPf as &$row) {
+        if (($row['id'] ?? '') === $pf['id']) {
+            $row['password_hash'] = hash_password_portable($newPass);
+            $row['temp_password_hash'] = '';
+            $row['temp_expires_at'] = 0;
+            $row['temp_change_token'] = '';
+            $row['temp_change_expires_at'] = 0;
+            $row['updated_at'] = date('c');
+            $pf = $row;
+            break;
+        }
+    }
+    unset($row);
+    slx_save_private_folders($allPf);
+    slx_set_private_folder_unlocked($auth['token'] ?? '', $pf['id'], true);
+
+    json_out([
+        'ok' => true,
+        'unlocked' => true,
+        'path' => '/' . ($pf['share_name'] ?? ''),
+        'folder' => slx_format_private_folder_public($pf, $auth['token'] ?? '', $currentUser),
+        'message' => 'Nova senha salva com sucesso! Sua pasta privada esta aberta.'
+    ]);
+}
+
+if ($route === 'private_folder_lock' && $method === 'POST') {
+    $pf = slx_get_user_private_folder($currentUser['id']);
+    if ($pf !== null) {
+        slx_set_private_folder_unlocked($auth['token'] ?? '', $pf['id'], false);
+    }
+    json_out(['ok' => true, 'locked' => true]);
 }
 
 if ($route === 'rotate_dav_key' && $method === 'POST') {
@@ -1080,6 +1430,7 @@ if ($route === 'drive_installer') {
 
     $targetPath = normalize_rel_path($rawPath !== '' ? $rawPath : '/');
     $targetPath = assert_path_allowed($targetUser, $targetPath, 'list');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $targetPath);
 
     $letter = strtoupper(preg_replace('/[^a-zA-Z]/', '', (string)($_GET['letter'] ?? 'L')));
     if (!preg_match('/^[E-Z]$/', $letter)) {
@@ -1773,6 +2124,9 @@ if ($route === 'sync_installer') {
 
     $rawPaths = slx_parse_sync_paths_input($_GET['paths'] ?? '');
     $validated = slx_validate_sync_folders($currentUser, $rawPaths);
+    foreach ($validated as $vf) {
+        assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $vf['path']);
+    }
 
     if ($engine === 'drive_y') {
         $pairsSeed = [];
@@ -2135,6 +2489,7 @@ if ($route === 'sync_installer') {
 // ==================== ARQUIVOS & PASTAS (WINDOWS EXPLORER) ====================
 if ($route === 'files') {
     $path = assert_path_allowed($currentUser, $_GET['path'] ?? '/', 'list');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     $showHidden = !empty($_GET['hidden']) && (($currentUser['role'] ?? '') === 'admin');
     $dirCacheFile = DATA_DIR . '/dir_cache_' . md5($path . ($showHidden ? '|hidden' : '')) . '.json';
     $effMode = get_effective_path_mode($currentUser, $path);
@@ -2157,7 +2512,7 @@ if ($route === 'files') {
             'items' => $res['items'] ?? [],
             'updated_at' => time()
         ]);
-        $res['items'] = filter_items_for_user($currentUser, $path, $res['items'] ?? []);
+        $res['items'] = filter_items_for_user($currentUser, $path, $res['items'] ?? [], $auth['token'] ?? '');
         $res['path'] = $path;
         $res['access_mode'] = $effMode;
         $res['bridge_online'] = true;
@@ -2171,7 +2526,7 @@ if ($route === 'files') {
             'ok' => true,
             'path' => $path,
             'access_mode' => $effMode,
-            'items' => filter_items_for_user($currentUser, $path, $cachedDir['items']),
+            'items' => filter_items_for_user($currentUser, $path, $cachedDir['items'], $auth['token'] ?? ''),
             'bridge_online' => is_bridge_online(),
             'cached' => true,
             'warning' => $res['error'] ?? null
@@ -2184,7 +2539,7 @@ if ($route === 'files') {
                 'ok' => true,
                 'path' => '/',
                 'access_mode' => $effMode,
-                'items' => filter_items_for_user($currentUser, '/', $state['root_items']),
+                'items' => filter_items_for_user($currentUser, '/', $state['root_items'], $auth['token'] ?? ''),
                 'bridge_online' => is_bridge_online(),
                 'cached' => true,
                 'warning' => $res['error'] ?? null
@@ -2204,6 +2559,7 @@ if ($route === 'mkdir' && $method === 'POST') {
         $parent = '/';
     } else {
         $parent = assert_path_allowed($currentUser, $rawParent, 'write');
+        assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $parent);
     }
     $name = trim((string)($body['name'] ?? ''));
     if (!$name || preg_match('/[\/\\\\:*?"<>|]/', $name)) {
@@ -2227,6 +2583,7 @@ if ($route === 'touch' && $method === 'POST') {
         json_out(['ok' => false, 'error' => 'Selecione uma pasta compartilhada antes de criar um arquivo.'], 400);
     }
     $parent = assert_path_allowed($currentUser, $rawParent, 'write');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $parent);
     $name = trim((string)($body['name'] ?? 'Novo Documento.txt'));
     $content = (string)($body['content'] ?? '');
     if (!$name || preg_match('/[\/\\\\:*?"<>|]/', $name)) {
@@ -2240,6 +2597,7 @@ if ($route === 'touch' && $method === 'POST') {
 if ($route === 'rename' && $method === 'POST') {
     $body = get_json_body();
     $path = assert_path_allowed($currentUser, $body['path'] ?? '', 'write');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     if ($path !== '/' && !is_parent_writable($currentUser, $path)) {
         json_out(['ok' => false, 'error' => 'Nao e permitido renomear a pasta raiz de um compartilhamento.'], 403);
     }
@@ -2259,6 +2617,7 @@ if (($route === 'copy' || $route === 'move') && $method === 'POST') {
     $body = get_json_body();
     $sources = $body['sources'] ?? [];
     $dest = assert_path_allowed($currentUser, $body['dest'] ?? '/', 'write');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $dest);
     if (!is_array($sources) || count($sources) === 0 || $dest === '/') {
         json_out(['ok' => false, 'error' => 'Selecione itens e uma pasta de destino valida.'], 400);
     }
@@ -2266,11 +2625,13 @@ if (($route === 'copy' || $route === 'move') && $method === 'POST') {
     foreach ($sources as $s) {
         if ($route === 'move') {
             $normS = assert_path_allowed($currentUser, $s, 'delete');
+            assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $normS);
             if ($normS !== '/' && !is_parent_writable($currentUser, $normS)) {
                 json_out(['ok' => false, 'error' => "Nao e permitido mover a pasta raiz '$normS'."], 403);
             }
         } else {
             $normS = assert_path_allowed($currentUser, $s, 'read');
+            assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $normS);
         }
         if ($normS !== '/' && user_has_denied_descendant($currentUser, $normS)) {
             json_out(['ok' => false, 'error' => "A pasta '$normS' contem subpastas com acesso restrito."], 403);
@@ -2306,6 +2667,7 @@ if ($route === 'delete' && $method === 'POST') {
     $cleanPaths = [];
     foreach ($paths as $p) {
         $normP = assert_path_allowed($currentUser, $p, 'delete');
+        assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $normP);
         if ($normP === '/') continue;
         if (!is_parent_writable($currentUser, $normP)) {
             json_out(['ok' => false, 'error' => 'Nao e permitido excluir a pasta principal do subdiretorio compartilhado.'], 403);
@@ -2335,6 +2697,7 @@ if ($route === 'compress' && $method === 'POST') {
         $rawDest = normalize_rel_path(dirname(normalize_rel_path($sources[0])));
     }
     $destDir = assert_path_allowed($currentUser, $rawDest, 'write');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $destDir);
     if ($destDir === '/') {
         json_out(['ok' => false, 'error' => 'Abra uma pasta compartilhada antes de compactar arquivos.'], 400);
     }
@@ -2368,6 +2731,7 @@ if ($route === 'compress' && $method === 'POST') {
     $cleanSources = [];
     foreach ($sources as $s) {
         $normS = assert_path_allowed($currentUser, $s, 'read');
+        assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $normS);
         if ($normS === '/') {
             json_out(['ok' => false, 'error' => 'Nao e permitido compactar a raiz inteira.'], 403);
         }
@@ -2412,6 +2776,7 @@ if ($route === 'extract' && $method === 'POST') {
     @set_time_limit(300);
     $body = get_json_body();
     $archivePath = assert_path_allowed($currentUser, $body['path'] ?? '', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $archivePath);
     if ($archivePath === '/' || !$archivePath) {
         json_out(['ok' => false, 'error' => 'Informe um arquivo compactado valido.'], 400);
     }
@@ -2431,6 +2796,7 @@ if ($route === 'extract' && $method === 'POST') {
         $rawDest = normalize_rel_path(dirname($archivePath));
     }
     $baseDest = assert_path_allowed($currentUser, $rawDest, 'write');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $baseDest);
     if ($baseDest === '/') {
         json_out(['ok' => false, 'error' => 'Selecione uma pasta compartilhada para descompactar.'], 400);
     }
@@ -2483,6 +2849,7 @@ if ($route === 'upload' && $method === 'POST') {
         json_out(['ok' => false, 'error' => 'Abra uma pasta compartilhada antes de enviar arquivos.'], 400);
     }
     $targetPath = assert_path_allowed($currentUser, $rawTarget, 'write');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $targetPath);
     if (empty($_FILES['files']) && empty($_FILES['file'])) {
         json_out(['ok' => false, 'error' => 'Nenhum arquivo recebido.'], 400);
     }
@@ -2545,6 +2912,7 @@ if ($route === 'upload' && $method === 'POST') {
 
 if ($route === 'download') {
     $path = assert_path_allowed($currentUser, $_GET['path'] ?? '', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     if ($path === '/' || !$path) {
         json_out(['ok' => false, 'error' => 'Caminho invalido para download.'], 400);
     }
@@ -2571,6 +2939,7 @@ if ($route === 'download') {
 
 if ($route === 'preview') {
     $path = assert_path_allowed($currentUser, $_GET['path'] ?? '', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     if ($path === '/') json_out(['ok' => false, 'error' => 'Caminho invalido.'], 400);
     $res = call_qnap_bridge('read_text', ['path' => $path], 20);
     json_out($res, !empty($res['ok']) ? 200 : 400);
@@ -2579,6 +2948,7 @@ if ($route === 'preview') {
 if ($route === 'save_text' && $method === 'POST') {
     $body = get_json_body();
     $path = assert_path_allowed($currentUser, $body['path'] ?? '', 'write');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     $content = (string)($body['content'] ?? '');
     if ($path === '/') json_out(['ok' => false, 'error' => 'Caminho invalido.'], 400);
     $res = call_qnap_bridge('write_text', ['path' => $path, 'content' => $content], 25);
@@ -2588,12 +2958,23 @@ if ($route === 'save_text' && $method === 'POST') {
 
 if ($route === 'search') {
     $path = assert_path_allowed($currentUser, $_GET['path'] ?? '/', 'list');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     $q = trim((string)($_GET['q'] ?? ''));
     if (strlen($q) < 1) json_out(['ok' => true, 'items' => []]);
     $res = call_qnap_bridge('search', ['path' => $path, 'query' => $q], 25);
-    if (!empty($res['ok']) && ($currentUser['role'] ?? '') !== 'admin' && !is_master_admin_user($currentUser)) {
-        $res['items'] = array_values(array_filter($res['items'] ?? [], function($it) use ($currentUser) {
-            return in_array(get_direct_path_mode($currentUser, $it['path'] ?? ''), ['rw', 'ro'], true);
+    if (!empty($res['ok'])) {
+        $tok = $auth['token'] ?? '';
+        $isAdm = (($currentUser['role'] ?? '') === 'admin' || is_master_admin_user($currentUser));
+        $res['items'] = array_values(array_filter($res['items'] ?? [], function($it) use ($currentUser, $tok, $isAdm) {
+            $ip = (string)($it['path'] ?? '');
+            $pf = slx_find_private_folder_for_path($ip);
+            if ($pf !== null) {
+                if (($currentUser['id'] ?? '') !== ($pf['owner_user_id'] ?? '')) return false;
+                if (!slx_is_private_folder_unlocked($tok, $pf['id'] ?? '')) return false;
+                return true;
+            }
+            if ($isAdm) return true;
+            return in_array(get_direct_path_mode($currentUser, $ip), ['rw', 'ro'], true);
         }));
     }
     json_out($res, !empty($res['ok']) ? 200 : 502);
@@ -2601,6 +2982,7 @@ if ($route === 'search') {
 
 if ($route === 'properties') {
     $path = assert_path_allowed($currentUser, $_GET['path'] ?? '/', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     $isAdmin = (($currentUser['role'] ?? '') === 'admin') || is_master_admin_user($currentUser);
     if (!$isAdmin && $path === '/') {
         json_out(['ok' => false, 'error' => 'Acesso restrito as propriedades da raiz.'], 403);
@@ -2642,19 +3024,33 @@ if ($route === 'shares') {
             json_out(['ok' => false, 'error' => 'Permissao insuficiente.'], 403);
         }
         $res = call_qnap_bridge('list_shares', [], 18);
-        if (!empty($res['ok'])) {
-            $shares = $res['shares'] ?? [];
-            if (($currentUser['role'] ?? '') !== 'admin' && !is_master_admin_user($currentUser)) {
-                $shares = array_values(array_filter($shares, fn($s) => is_path_allowed($currentUser, '/' . ($s['name'] ?? ''), 'list')));
+        $tok = $auth['token'] ?? '';
+        $filterSharesFn = function($shares) use ($currentUser, $tok) {
+            $out = [];
+            foreach ($shares as $s) {
+                $sn = (string)($s['name'] ?? '');
+                $pf = slx_find_private_folder_by_share($sn);
+                if ($pf !== null) {
+                    if (($currentUser['id'] ?? '') !== ($pf['owner_user_id'] ?? '')) continue;
+                    $s['is_private'] = true;
+                    $s['private_id'] = (string)($pf['id'] ?? '');
+                    $s['private_locked'] = !slx_is_private_folder_unlocked($tok, $pf['id'] ?? '');
+                    $out[] = $s;
+                    continue;
+                }
+                if (($currentUser['role'] ?? '') === 'admin' || is_master_admin_user($currentUser) || is_path_allowed($currentUser, '/' . $sn, 'list')) {
+                    $out[] = $s;
+                }
             }
+            return $out;
+        };
+        if (!empty($res['ok'])) {
+            $shares = $filterSharesFn($res['shares'] ?? []);
             json_out(['ok' => true, 'shares' => $shares]);
         }
         $state = read_json_file(STATE_FILE, []);
         if (!empty($state['shares'])) {
-            $shares = $state['shares'];
-            if (($currentUser['role'] ?? '') !== 'admin' && !is_master_admin_user($currentUser)) {
-                $shares = array_values(array_filter($shares, fn($s) => is_path_allowed($currentUser, '/' . ($s['name'] ?? ''), 'list')));
-            }
+            $shares = $filterSharesFn($state['shares']);
             json_out(['ok' => true, 'shares' => $shares, 'cached' => true]);
         }
         json_out($res, 502);
@@ -2968,6 +3364,13 @@ function build_auto_qnap_share_root_modes(array $userRecord): array {
     foreach ($sharesList as $sh) {
         $shName = trim((string)($sh['name'] ?? ''));
         if ($shName === '') continue;
+        $pf = slx_find_private_folder_by_share($shName);
+        if ($pf !== null) {
+            if (($userRecord['id'] ?? '') === ($pf['owner_user_id'] ?? '')) {
+                $map[$shName] = 'rw';
+            }
+            continue;
+        }
         $rootKey = '/' . $shName;
         if (isset($pa[$rootKey])) {
             $rootMode = $pa[$rootKey];
@@ -3008,6 +3411,13 @@ function build_auto_qnap_share_access(array $userRecord): array {
     foreach ($sharesList as $sh) {
         $shName = trim((string)($sh['name'] ?? ''));
         if ($shName === '') continue;
+        $pf = slx_find_private_folder_by_share($shName);
+        if ($pf !== null) {
+            if (($userRecord['id'] ?? '') === ($pf['owner_user_id'] ?? '')) {
+                $map[$shName] = 'rw';
+            }
+            continue;
+        }
         $rootKey = '/' . $shName;
         if (isset($pa[$rootKey])) {
             $mode = $pa[$rootKey];
@@ -3075,6 +3485,12 @@ if ($route === 'users') {
         }
         if (!$name || !$email || strlen($password) < 8) {
             json_out(['ok' => false, 'error' => 'Preencha nome, usuario/e-mail e senha (min. 8 caracteres).'], 400);
+        }
+        if ($notifyEmail !== '' && !filter_var($notifyEmail, FILTER_VALIDATE_EMAIL)) {
+            json_out(['ok' => false, 'error' => 'Informe um e-mail de notificacao valido.'], 400);
+        }
+        if (get_user_contact_email(['email' => $email, 'notify_email' => $notifyEmail]) === '') {
+            json_out(['ok' => false, 'error' => 'Informe um e-mail valido (no campo Login/E-mail ou E-mail de Notificacao) para recuperacao de senha.'], 400);
         }
         foreach ($users as $u) {
             if (strcasecmp($u['email'] ?? '', $email) === 0 || strcasecmp($u['username'] ?? '', $email) === 0) {
@@ -3541,6 +3957,7 @@ if ($route === 'cad_prewarm') {
     @set_time_limit(180);
     $body = ($method === 'POST') ? get_json_body() : $_GET;
     $path = assert_path_allowed($currentUser, $body['path'] ?? '/', 'read');
+    assert_private_folder_unlocked($currentUser, $auth['token'] ?? '', $path);
     $limit = max(1, min(12, (int)($body['limit'] ?? 8)));
     $cadExts = ['sldasm', 'slddrw', 'sldprt', 'easm', 'edrw', 'eprt', 'step', 'stp', 'iges', 'igs', 'dxf', 'dwg'];
 

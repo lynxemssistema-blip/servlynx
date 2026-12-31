@@ -22,6 +22,10 @@ import re
 import fcntl
 import threading
 import hashlib
+try:
+    import pwd
+except ImportError:
+    pwd = None
 
 try:
     import urllib2 as url_req
@@ -1350,6 +1354,84 @@ def handle_create_share(payload):
     return {"ok": True, "name": name}
 
 
+def handle_create_private_share(payload):
+    name = u_str(payload.get("name") or "").strip()
+    nas_user = u_str(payload.get("nas_username") or "").strip()
+    comment = u_str(payload.get("comment") or "Pasta Privada ServLynx").strip()
+    if not name or not re.match(r"^[a-zA-Z0-9_\-\s]{2,40}$", name):
+        return {"ok": False, "error": "Nome invalido. Use apenas letras, numeros, espacos, - ou _ (2 a 40 caracteres)."}
+    if not nas_user or not re.match(r"^[a-zA-Z0-9._\-]{2,32}$", nas_user):
+        return {"ok": False, "error": "Usuario QNAP invalido para pasta privada."}
+    reserved = set([
+        "public", "web", "download", "multimedia", "homes", "home",
+        "servidor eco", "backup_servidor_eco", "lynx", "musica",
+        "recordings", "usb", "printers", "global"
+    ])
+    if name.lower() in reserved:
+        return {"ok": False, "error": "Este nome de pasta e reservado pelo sistema."}
+
+    name_b = b_str(name)
+    nas_b = b_str(nas_user)
+    comment_b = b_str(comment)
+    smb_all = parse_smb_shares()
+    for existing_name in smb_all.keys():
+        if u_str(existing_name).lower() == name.lower():
+            return {"ok": False, "error": "Ja existe uma pasta compartilhada com este nome no QNAP."}
+
+    target_dir = os.path.join(BASE_SHARE_DIR, name_b)
+    if os.path.exists(target_dir):
+        return {"ok": False, "error": "Ja existe uma pasta com este nome na raiz do QNAP."}
+
+    try:
+        os.makedirs(target_dir, 0o700)
+        os.chmod(target_dir, 0o700)
+    except Exception as exc:
+        return {"ok": False, "error": "Falha ao criar pasta privada no QNAP: %s" % exc}
+
+    if pwd is not None:
+        try:
+            pw = pwd.getpwnam(nas_b)
+            os.chown(target_dir, pw.pw_uid, pw.pw_gid)
+        except Exception as exc:
+            log("Aviso chown pasta privada %s (%s): %s" % (name_b, nas_b, exc))
+
+    if os.path.exists("/usr/bin/setfacl"):
+        try:
+            run_cmd(["/usr/bin/setfacl", "-b", target_dir])
+            run_cmd(["/usr/bin/setfacl", "-m", "u:%s:rwx,d:u:%s:rwx" % (nas_b, nas_b), target_dir])
+        except Exception as exc:
+            log("Aviso setfacl pasta privada %s (%s): %s" % (name_b, nas_b, exc))
+
+    link_path = os.path.join("/share", name_b)
+    if not os.path.exists(link_path):
+        try:
+            os.symlink(target_dir, link_path)
+        except Exception:
+            pass
+
+    if os.path.exists("/sbin/setcfg"):
+        conf = "/etc/config/smb.conf"
+        cmds = [
+            ["/sbin/setcfg", name_b, "comment", comment_b, "-f", conf],
+            ["/sbin/setcfg", name_b, "path", target_dir, "-f", conf],
+            ["/sbin/setcfg", name_b, "browsable", "no", "-f", conf],
+            ["/sbin/setcfg", name_b, "public", "no", "-f", conf],
+            ["/sbin/setcfg", name_b, "writable", "yes", "-f", conf],
+            ["/sbin/setcfg", name_b, "hide unreadable", "yes", "-f", conf],
+            ["/sbin/setcfg", name_b, "oplocks", "yes", "-f", conf],
+            ["/sbin/setcfg", name_b, "inherit permissions", "yes", "-f", conf],
+            ["/sbin/setcfg", name_b, "valid users", '"%s"' % nas_b, "-f", conf],
+            ["/sbin/setcfg", name_b, "write list", '"%s"' % nas_b, "-f", conf],
+            ["/sbin/setcfg", name_b, "read list", "", "-f", conf],
+            ["/sbin/setcfg", name_b, "invalid users", "guest", "-f", conf]
+        ]
+        for c in cmds:
+            run_cmd(c)
+        _reload_smb()
+
+    return {"ok": True, "name": name, "path": "/" + name, "nas_username": nas_user}
+
+
 def handle_delete_share(payload):
     name = (payload.get("name") or "").strip()
     if not name or name in ("Public", "Web", "Download", "Multimedia", "homes"):
@@ -2277,6 +2359,8 @@ def dispatch_task(task):
             return handle_list_shares()
         if action == "create_share":
             return handle_create_share(payload)
+        if action == "create_private_share":
+            return handle_create_private_share(payload)
         if action == "delete_share":
             return handle_delete_share(payload)
         if action == "set_share_access":

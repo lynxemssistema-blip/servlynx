@@ -29,6 +29,8 @@
     searchQuery: '',
     sharesCache: [],
     currentDirAccessMode: 'rw',
+    privateFolder: null,
+    userContactEmail: '',
     qnapStatus: null,
     deferredInstallPrompt: null,
     audio: { playlist: [], index: -1 },
@@ -349,7 +351,10 @@
       throw new Error(data.error || 'Sessão expirada.');
     }
     if (!res.ok || data.ok === false) {
-      throw new Error(data.error || `Erro HTTP ${res.status}`);
+      const err = new Error(data.error || `Erro HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -408,6 +413,8 @@
   function handleForceLogout() {
     state.token = '';
     state.user = null;
+    state.privateFolder = null;
+    state.userContactEmail = '';
     localStorage.removeItem('servlynx_token');
     $('appShell').classList.add('hidden');
     $('loginScreen').classList.remove('hidden');
@@ -454,8 +461,360 @@
     updateBridgeBadge(bridgeOnline);
     renderTabs();
     loadSharesSidebar();
+    loadPrivateFolderStatus();
     navigateTo('/', false);
     refreshStatusLoop();
+  }
+
+  function isInsidePrivateFolder(path) {
+    const pf = state.privateFolder;
+    if (!pf || !pf.path) return false;
+    const p = String(path || '/');
+    return p.toLowerCase() === pf.path.toLowerCase() || p.toLowerCase().startsWith(pf.path.toLowerCase() + '/');
+  }
+
+  function updatePrivateFolderButtons() {
+    const pf = state.privateFolder;
+    const heroBtn = $('btnHeroPrivateFolder');
+    const sideBtn = $('btnSidePrivateFolder');
+    const ddBtn = $('btnNewPrivateFolderDd');
+    if (pf && pf.share_name) {
+      const ico = pf.locked ? '🔒' : '🔓';
+      if (heroBtn) heroBtn.textContent = `${ico} Abrir Pasta Privada (${pf.share_name})`;
+      if (sideBtn) sideBtn.innerHTML = `<span class="side-ico">${ico}</span><span>Pasta Privada: ${escapeHtml(pf.share_name)}</span>`;
+      if (ddBtn) ddBtn.innerHTML = `<span class="dd-ico">${ico}</span> Abrir Minha Pasta Privada`;
+    } else {
+      if (heroBtn) heroBtn.textContent = '🔒 Criar Pasta Privada';
+      if (sideBtn) sideBtn.innerHTML = '<span class="side-ico">🔒</span><span>Criar Pasta Privada (com Senha)</span>';
+      if (ddBtn) ddBtn.innerHTML = '<span class="dd-ico">🔒</span> Criar Pasta Privada (com Senha)';
+    }
+  }
+
+  async function loadPrivateFolderStatus() {
+    try {
+      const res = await apiFetch('private_folder_status');
+      state.privateFolder = res.has_folder ? res.folder : null;
+      state.userContactEmail = res.user_contact_email || '';
+      updatePrivateFolderButtons();
+      if (state.sharesCache && state.sharesCache.length) {
+        renderSidebarShares(state.sharesCache);
+      }
+    } catch { /* ignore */ }
+  }
+
+  function openPrivateFolderEntry() {
+    const pf = state.privateFolder;
+    if (!pf || !pf.share_name) {
+      openCreatePrivateFolderModal();
+      return;
+    }
+    if (!pf.locked) {
+      navigateTo(pf.path);
+      return;
+    }
+    openUnlockPrivateFolderModal(pf.share_name, pf.masked_email || '');
+  }
+
+  function openCreatePrivateFolderModal() {
+    const first = String(state.user?.name || state.user?.email || 'Usuario').trim().split(/\s+/)[0].replace(/[^a-zA-Z0-9_\-]/g, '');
+    const defaultName = first ? `Privado - ${first}` : 'Minha Pasta Privada';
+    const preEmail = state.userContactEmail || (String(state.user?.email || '').includes('@') ? state.user.email : '');
+
+    showModal('🔒 Criar Minha Pasta Privada (com Senha)', `
+      <div class="drive-steps-box" style="margin-top:0;margin-bottom:12px">
+        <strong>Na raiz do QNAP — exclusiva sua!</strong>
+        Você pode criar <strong>1 pasta privada</strong> na raiz do QNAP (e quantas subpastas quiser dentro dela). Outros usuários não conseguem abrir nem ver que ela existe, tanto pelo <strong>Celular</strong> quanto pelo <strong>PC</strong>.
+      </div>
+      <div class="form-group">
+        <label for="pfName">Nome da Pasta Privada</label>
+        <input type="text" id="pfName" value="${escapeHtml(defaultName)}" maxlength="40" placeholder="Ex: Privado - Carlos" />
+      </div>
+      <div class="form-group">
+        <label for="pfEmail">E-mail Válido (obrigatório para redefinir a senha se esquecer)</label>
+        <input type="email" id="pfEmail" value="${escapeHtml(preEmail)}" placeholder="seuemail@empresa.com.br" required />
+      </div>
+      <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px">
+        <div class="form-group">
+          <label for="pfPass">Senha da Pasta (mín. 6 caracteres)</label>
+          <div class="password-wrap">
+            <input type="password" id="pfPass" autocomplete="new-password" placeholder="Crie uma senha" />
+            <button type="button" id="btnTogglePfPass" class="btn-eye" title="Mostrar/ocultar">👁</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="pfPassConfirm">Confirmar Senha</label>
+          <input type="password" id="pfPassConfirm" autocomplete="new-password" placeholder="Repita a senha" />
+        </div>
+      </div>
+      <div id="pfCreateErr" class="login-error hidden"></div>
+    `, [
+      { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
+      {
+        text: '🔒 Criar Pasta Privada',
+        cls: 'btn-primary',
+        onClick: async () => {
+          const errEl = $('pfCreateErr');
+          if (errEl) errEl.classList.add('hidden');
+          const name = ($('pfName')?.value || '').trim();
+          const email = ($('pfEmail')?.value || '').trim();
+          const password = $('pfPass')?.value || '';
+          const confirm_password = $('pfPassConfirm')?.value || '';
+          if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            if (errEl) { errEl.textContent = 'Informe o nome da pasta e um e-mail válido.'; errEl.classList.remove('hidden'); }
+            return;
+          }
+          if (password.length < 6) {
+            if (errEl) { errEl.textContent = 'A senha da pasta deve ter no mínimo 6 caracteres.'; errEl.classList.remove('hidden'); }
+            return;
+          }
+          if (password !== confirm_password) {
+            if (errEl) { errEl.textContent = 'A confirmação da senha não confere.'; errEl.classList.remove('hidden'); }
+            return;
+          }
+          try {
+            const res = await apiFetch('private_folder_create', {
+              method: 'POST',
+              json: { name, email, password, confirm_password }
+            });
+            state.privateFolder = res.folder;
+            state.userContactEmail = email;
+            updatePrivateFolderButtons();
+            closeModal();
+            toast(res.message || 'Pasta privada criada!', 'ok');
+            await loadSharesSidebar();
+            navigateTo(res.folder.path);
+          } catch (e) {
+            if (errEl) { errEl.textContent = e.message; errEl.classList.remove('hidden'); }
+            else toast(e.message, 'err');
+          }
+        }
+      }
+    ]);
+    if ($('btnTogglePfPass')) {
+      $('btnTogglePfPass').onclick = () => {
+        const inp = $('pfPass');
+        if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+      };
+    }
+  }
+
+  function openUnlockPrivateFolderModal(shareName, maskedEmail = '') {
+    const emailHint = maskedEmail || state.privateFolder?.masked_email || '';
+    showModal(`🔒 Pasta Privada: ${shareName}`, `
+      <p style="margin-top:0;font-size:13px">Digite a senha da sua pasta privada (ou a <strong>senha temporária</strong> recebida por e-mail) para abrir:</p>
+      <div class="form-group">
+        <label for="pfUnlockPass">Senha da Pasta Privada</label>
+        <div class="password-wrap">
+          <input type="password" id="pfUnlockPass" autocomplete="current-password" placeholder="Digite sua senha ou senha temporária" />
+          <button type="button" id="btnTogglePfUnlockPass" class="btn-eye" title="Mostrar/ocultar">👁</button>
+        </div>
+      </div>
+      <div id="pfUnlockMsg" class="hidden" style="margin:8px 0;padding:9px 11px;border-radius:8px;font-size:12.5px"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px">
+        <button type="button" class="btn-link-login" id="btnPfForgot">🔑 Esqueci a senha desta pasta (enviar senha temporária)</button>
+        ${emailHint ? `<small style="color:var(--text-muted)">E-mail: ${escapeHtml(emailHint)}</small>` : ''}
+      </div>
+    `, [
+      { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
+      { text: '🔓 Desbloquear Pasta', cls: 'btn-primary', onClick: () => submitUnlock() }
+    ]);
+
+    const showMsg = (txt, isOk) => {
+      const m = $('pfUnlockMsg');
+      if (!m) return;
+      m.className = isOk ? 'cred-ok-box' : 'login-error';
+      m.textContent = txt;
+      m.classList.remove('hidden');
+    };
+
+    const submitUnlock = async () => {
+      const pw = $('pfUnlockPass')?.value || '';
+      if (!pw) { showMsg('Digite a senha da pasta privada.', false); return; }
+      try {
+        const res = await apiFetch('private_folder_unlock', {
+          method: 'POST',
+          json: { share_name: shareName, password: pw }
+        });
+        if (res.must_change_password && res.change_token) {
+          openForceChangePrivatePasswordModal(res.change_token, res.share_name || shareName);
+          return;
+        }
+        if (res.folder) state.privateFolder = res.folder;
+        else if (state.privateFolder) state.privateFolder.locked = false;
+        updatePrivateFolderButtons();
+        closeModal();
+        toast('Pasta privada desbloqueada!', 'ok');
+        navigateTo(res.path || ('/' + shareName));
+      } catch (e) {
+        showMsg(e.message || 'Senha incorreta.', false);
+      }
+    };
+
+    if ($('pfUnlockPass')) {
+      $('pfUnlockPass').focus();
+      $('pfUnlockPass').onkeydown = (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); submitUnlock(); }
+      };
+    }
+    if ($('btnTogglePfUnlockPass')) {
+      $('btnTogglePfUnlockPass').onclick = () => {
+        const inp = $('pfUnlockPass');
+        if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+      };
+    }
+    if ($('btnPfForgot')) {
+      $('btnPfForgot').onclick = async () => {
+        const btn = $('btnPfForgot');
+        btn.disabled = true;
+        btn.textContent = '⏳ Enviando senha temporária...';
+        try {
+          const res = await apiFetch('private_folder_forgot', { method: 'POST', json: {} });
+          showMsg(`✅ ${res.message || 'Senha temporária enviada para seu e-mail!'} Você continua logado — digite-a acima para criar uma nova senha.`, true);
+        } catch (e) {
+          showMsg(e.message || 'Erro ao enviar senha temporária.', false);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '🔑 Esqueci a senha desta pasta (enviar senha temporária)';
+        }
+      };
+    }
+  }
+
+  function openForceChangePrivatePasswordModal(changeToken, shareName) {
+    showModal('🔑 Definir Nova Senha da Pasta Privada', `
+      <div class="cred-ok-box">
+        ✅ Senha temporária aceita! Você continua logado no ServLynx. Defina agora sua <strong>nova senha definitiva</strong> para abrir <strong>${escapeHtml(shareName)}</strong>.
+      </div>
+      <div class="form-group">
+        <label for="pfNewPass">Nova Senha (mín. 6 caracteres)</label>
+        <div class="password-wrap">
+          <input type="password" id="pfNewPass" autocomplete="new-password" placeholder="Crie uma nova senha" />
+          <button type="button" id="btnTogglePfNewPass" class="btn-eye" title="Mostrar/ocultar">👁</button>
+        </div>
+      </div>
+      <div class="form-group">
+        <label for="pfNewPassConfirm">Confirmar Nova Senha</label>
+        <input type="password" id="pfNewPassConfirm" autocomplete="new-password" placeholder="Repita a nova senha" />
+      </div>
+      <div id="pfNewPassErr" class="login-error hidden"></div>
+    `, [
+      {
+        text: '💾 Salvar Nova Senha e Abrir Pasta',
+        cls: 'btn-primary',
+        onClick: async () => {
+          const errEl = $('pfNewPassErr');
+          if (errEl) errEl.classList.add('hidden');
+          const new_password = $('pfNewPass')?.value || '';
+          const confirm_password = $('pfNewPassConfirm')?.value || '';
+          if (new_password.length < 6) {
+            if (errEl) { errEl.textContent = 'A nova senha deve ter no mínimo 6 caracteres.'; errEl.classList.remove('hidden'); }
+            return;
+          }
+          if (new_password !== confirm_password) {
+            if (errEl) { errEl.textContent = 'A confirmação da nova senha não confere.'; errEl.classList.remove('hidden'); }
+            return;
+          }
+          try {
+            const res = await apiFetch('private_folder_change_password', {
+              method: 'POST',
+              json: { change_token: changeToken, new_password, confirm_password }
+            });
+            if (res.folder) state.privateFolder = res.folder;
+            updatePrivateFolderButtons();
+            closeModal();
+            toast(res.message || 'Nova senha salva! Pasta aberta.', 'ok');
+            navigateTo(res.path || ('/' + shareName));
+          } catch (e) {
+            if (errEl) { errEl.textContent = e.message; errEl.classList.remove('hidden'); }
+          }
+        }
+      }
+    ]);
+    if ($('pfNewPass')) $('pfNewPass').focus();
+    if ($('btnTogglePfNewPass')) {
+      $('btnTogglePfNewPass').onclick = () => {
+        const inp = $('pfNewPass');
+        if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+      };
+    }
+  }
+
+  function openChangePrivatePasswordModal() {
+    const pf = state.privateFolder;
+    if (!pf) return;
+    showModal(`🔑 Trocar Senha — ${pf.share_name}`, `
+      <div class="form-group">
+        <label for="pfCurPass">Senha Atual da Pasta Privada</label>
+        <input type="password" id="pfCurPass" autocomplete="current-password" placeholder="Digite a senha atual" />
+      </div>
+      <div class="form-group">
+        <label for="pfChgNewPass">Nova Senha (mín. 6 caracteres)</label>
+        <input type="password" id="pfChgNewPass" autocomplete="new-password" placeholder="Crie uma nova senha" />
+      </div>
+      <div class="form-group">
+        <label for="pfChgConfirmPass">Confirmar Nova Senha</label>
+        <input type="password" id="pfChgConfirmPass" autocomplete="new-password" placeholder="Repita a nova senha" />
+      </div>
+      <div id="pfChgErr" class="login-error hidden"></div>
+    `, [
+      { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
+      {
+        text: '💾 Atualizar Senha',
+        cls: 'btn-primary',
+        onClick: async () => {
+          const errEl = $('pfChgErr');
+          if (errEl) errEl.classList.add('hidden');
+          const current_password = $('pfCurPass')?.value || '';
+          const new_password = $('pfChgNewPass')?.value || '';
+          const confirm_password = $('pfChgConfirmPass')?.value || '';
+          if (!current_password || new_password.length < 6 || new_password !== confirm_password) {
+            if (errEl) { errEl.textContent = 'Verifique a senha atual e informe uma nova senha (mín. 6 caracteres) igual nos dois campos.'; errEl.classList.remove('hidden'); }
+            return;
+          }
+          try {
+            const res = await apiFetch('private_folder_change_password', {
+              method: 'POST',
+              json: { current_password, new_password, confirm_password }
+            });
+            if (res.folder) state.privateFolder = res.folder;
+            updatePrivateFolderButtons();
+            closeModal();
+            toast('Senha da pasta privada alterada!', 'ok');
+          } catch (e) {
+            if (errEl) { errEl.textContent = e.message; errEl.classList.remove('hidden'); }
+          }
+        }
+      }
+    ]);
+  }
+
+  async function lockPrivateFolderNow() {
+    try {
+      await apiFetch('private_folder_lock', { method: 'POST', json: {} });
+      if (state.privateFolder) state.privateFolder.locked = true;
+      updatePrivateFolderButtons();
+      toast('Pasta privada bloqueada com sucesso!', 'ok');
+      if (isInsidePrivateFolder(currentPath())) navigateTo('/');
+      else if (state.sharesCache.length) renderSidebarShares(state.sharesCache);
+    } catch (e) {
+      toast(e.message || 'Erro ao bloquear pasta.', 'err');
+    }
+  }
+
+  function openUserManualPdfModal(autoDownload = false) {
+    const viewUrl = `${API_URL}?route=user_manual_pdf&token=${encodeURIComponent(state.token || '')}`;
+    const dlUrl = `${API_URL}?route=user_manual_pdf&download=1&token=${encodeURIComponent(state.token || '')}`;
+    if (autoDownload) {
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = 'Manual_Usuario_Drive_Y_ServLynx.pdf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast('Baixando Manual_Usuario_Drive_Y_ServLynx.pdf...', 'ok');
+      return;
+    }
+    window.open(viewUrl, '_blank', 'noopener');
   }
 
   function updateBridgeBadge(online) {
@@ -713,6 +1072,20 @@
   function updateAccessModeBanner(path) {
     const banner = $('accessModeBanner');
     if (!banner) return;
+    banner.classList.remove('private-banner');
+    if (isInsidePrivateFolder(path) && !state.searchActive) {
+      banner.className = 'info-banner private-banner';
+      banner.innerHTML = `
+        <span>🔓 <strong>Sua Pasta Privada</strong> — somente você tem acesso (subpastas liberadas).</span>
+        <span class="private-banner-actions">
+          <button type="button" class="btn-sm" id="btnPfBannerChangePass">🔑 Trocar Senha</button>
+          <button type="button" class="btn-sm" id="btnPfBannerLock">🔒 Bloquear Pasta</button>
+        </span>
+      `;
+      if ($('btnPfBannerChangePass')) $('btnPfBannerChangePass').onclick = openChangePrivatePasswordModal;
+      if ($('btnPfBannerLock')) $('btnPfBannerLock').onclick = lockPrivateFolderNow;
+      return;
+    }
     if (state.user?.role === 'admin' || path === '/' || state.searchActive) {
       banner.classList.add('hidden');
       return;
@@ -754,6 +1127,12 @@
         toast('Aviso: exibindo cache da raiz (' + res.warning + ')', 'err');
       }
     } catch (err) {
+      if (err && err.status === 423 && err.data && err.data.private_locked) {
+        state.items = [];
+        renderFiles();
+        openUnlockPrivateFolderModal(err.data.share_name || path.split('/').filter(Boolean)[0] || 'Pasta Privada', err.data.masked_email || '');
+        return;
+      }
       state.items = [];
       renderFiles();
       toast(err.message, 'err');
@@ -791,8 +1170,14 @@
       btn.className = 'side-item' + (state.currentSection === 'explorer' && (cp === path || cp.startsWith(path + '/')) ? ' active' : '');
       btn.dataset.nav = 'explorer';
       btn.dataset.path = path;
-      btn.innerHTML = `<span class="side-ico">📁</span><span>${escapeHtml(name)}</span>`;
-      btn.onclick = () => navigateTo(path);
+      const isPriv = !!s.is_private || (state.privateFolder && String(state.privateFolder.share_name || '').toLowerCase() === String(name).toLowerCase());
+      const privLocked = isPriv && (typeof s.private_locked === 'boolean' ? s.private_locked : !!state.privateFolder?.locked);
+      const ico = isPriv ? (privLocked ? '🔒' : '🔓') : '📁';
+      btn.innerHTML = `<span class="side-ico">${ico}</span><span>${escapeHtml(name)}</span>`;
+      btn.onclick = () => {
+        if (isPriv && privLocked) openUnlockPrivateFolderModal(name, state.privateFolder?.masked_email || '');
+        else navigateTo(path);
+      };
       bindFolderDropTarget(btn, () => path);
       wrap.appendChild(btn);
     });
@@ -871,9 +1256,13 @@
         const tr = document.createElement('tr');
         tr.className = 'file-row' + (state.selectedPaths.has(item.path) ? ' selected' : '');
         tr.dataset.path = item.path;
-        const accBadge = item.access_mode === 'ro'
-          ? '<span class="file-access-badge ro" title="Somente Leitura">RO</span>'
-          : (item.access_mode === 'traverse' ? '<span class="file-access-badge partial" title="Contém subpasta liberada">Parcial</span>' : '');
+        const accBadge = item.is_private
+          ? (item.private_locked
+            ? '<span class="file-access-badge private" title="Pasta Privada (bloqueada)">🔒 Privada</span>'
+            : '<span class="file-access-badge private-open" title="Pasta Privada (aberta)">🔓 Privada</span>')
+          : (item.access_mode === 'ro'
+            ? '<span class="file-access-badge ro" title="Somente Leitura">RO</span>'
+            : (item.access_mode === 'traverse' ? '<span class="file-access-badge partial" title="Contém subpasta liberada">Parcial</span>' : ''));
         const subMob = item.is_dir
           ? (item.is_share ? 'Pasta Compartilhada' : 'Pasta')
           : `${formatBytes(item.size)} • ${formatDate(item.mtime)}`;
@@ -909,9 +1298,13 @@
         const visualHtml = isImg
           ? `<div class="file-card-thumb-wrap"><img class="file-card-thumb" loading="lazy" src="${mediaUrl(item.path, true)}" alt="${escapeHtml(item.name)}" /></div>`
           : `<div class="file-card-ico">${meta.ico}</div>`;
-        const accBadge = item.access_mode === 'ro'
-          ? ' <span class="file-access-badge ro">RO</span>'
-          : (item.access_mode === 'traverse' ? ' <span class="file-access-badge partial">Parcial</span>' : '');
+        const accBadge = item.is_private
+          ? (item.private_locked
+            ? ' <span class="file-access-badge private">🔒 Privada</span>'
+            : ' <span class="file-access-badge private-open">🔓 Privada</span>')
+          : (item.access_mode === 'ro'
+            ? ' <span class="file-access-badge ro">RO</span>'
+            : (item.access_mode === 'traverse' ? ' <span class="file-access-badge partial">Parcial</span>' : ''));
         card.innerHTML = `
           <div class="file-card-top">
             <button type="button" class="item-check" title="Selecionar">✓</button>
@@ -1283,6 +1676,10 @@
 
   async function openItem(item) {
     if (item.is_dir) {
+      if (item.is_private && item.private_locked) {
+        openUnlockPrivateFolderModal(item.name, state.privateFolder?.masked_email || '');
+        return;
+      }
       navigateTo(item.path);
       return;
     }
@@ -3420,7 +3817,7 @@
         </div>
       </div>
       <div class="form-group">
-        <label>E-mail para Notificações / Recuperação (opcional se o login já for e-mail)</label>
+        <label>E-mail Válido para Notificações / Recuperação (obrigatório se o login não for e-mail)</label>
         <input type="email" id="usrNotifyEmail" autocomplete="off" value="${escapeHtml(existing?.notify_email || '')}" placeholder="Ex: contato@empresa.com.br" />
       </div>
       <div class="form-group">
@@ -3558,6 +3955,15 @@
             send_email: $('chkSendEmailOnSave')?.checked ?? false,
             send_whatsapp: $('chkSendWaOnSave')?.checked ?? false
           };
+          if (!isEdit) {
+            const loginMail = String(payload.email || '').trim();
+            const notifyMail = String(payload.notify_email || '').trim();
+            const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+            if (!emailRe.test(loginMail) && !emailRe.test(notifyMail)) {
+              toast('Informe um e-mail válido (no Login/E-mail ou em E-mail para Notificações) para recuperação de senha.', 'err');
+              return;
+            }
+          }
           try {
             const res = await apiFetch('users', { method: isEdit ? 'PUT' : 'POST', json: payload });
             if (isEdit && (payload.send_email || payload.send_whatsapp) && res?.user?.id) {
@@ -4565,7 +4971,12 @@
     return `ServLynx - ${clean[clean.length - 1]}`;
   }
 
-  function openDriveModal(explicitPath = null, secondarySubdir = null) {
+  function isMobileDeviceUa() {
+    const ua = String(navigator.userAgent || '');
+    return /android|iphone|ipad|ipod|mobile/i.test(ua) || window.innerWidth <= 768;
+  }
+
+  function openDriveModal(explicitPath = null, secondarySubdir = null, initialTab = null) {
     const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
     const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
     const userEmail = state.user?.email || state.user?.username || '';
@@ -4574,6 +4985,7 @@
     const recommendedRoot = getRecommendedDriveRoot(rawTarget);
     const isDeepSubdir = rawTarget !== '/' && rawTarget.split('/').filter(Boolean).length > 1;
     const startPath = isDeepSubdir ? recommendedRoot : rawTarget;
+    let activeTab = initialTab || (isMobileDeviceUa() ? 'mobile' : 'pc');
 
     const pathCandidates = [];
     const seenPaths = new Set();
@@ -4583,7 +4995,10 @@
       pathCandidates.push({ path: p, label: lbl });
     };
     if (recommendedRoot !== '/') {
-      pushPathOpt(recommendedRoot, `🗂️ ${recommendedRoot} (Pasta Principal — Recomendado p/ SolidWorks & Referências)`);
+      pushPathOpt(recommendedRoot, `🗂️ ${recommendedRoot} (Pasta Principal — Recomendado)`);
+    }
+    if (state.privateFolder?.path && !state.privateFolder.locked) {
+      pushPathOpt(state.privateFolder.path, `🔒 ${state.privateFolder.path} (Minha Pasta Privada)`);
     }
     pushPathOpt('/', '🗄️ Todas as pastas liberadas (Raiz ServLynx)');
     if (isDeepSubdir) pushPathOpt(rawTarget, `📁 Subpasta atual: ${rawTarget}`);
@@ -4594,124 +5009,160 @@
     (state.sharesCache || []).forEach((s) => {
       if (s?.name) pushPathOpt(`/${s.name}`, `🗂️ /${s.name}`);
     });
-    if (!seenPaths.size) pushPathOpt('/Public', '🗂️ /Public');
+    if (!seenPaths.size) pushPathOpt('/Servidor Eco', '🗂️ /Servidor Eco');
 
     const savedLetterRaw = (localStorage.getItem('servlynx_drive_letter') || 'Y').toUpperCase();
     const savedLetter = /^[E-Z]$/.test(savedLetterRaw) ? savedLetterRaw : 'Y';
     const letters = 'EFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
-    showModal('💿 Instalar Drive de Rede no Windows & App', `
-      <div class="drive-option-card">
-        <h4>1. Instalar Pasta como Drive Local no Windows (Abrir e Salvar em Qualquer Programa)</h4>
-        <div class="drive-feature-chips" id="drvFeatureChips">
-          <span class="drive-feature-chip">✓ Tailscale + SMB3 Direto (Alta Velocidade)</span>
-          <span class="drive-feature-chip">✓ SolidWorks / AutoCAD / Office / PDF</span>
-          <span class="drive-feature-chip">✓ Permissões exatas por usuário e subpasta</span>
-          <span class="drive-feature-chip">✓ Reconexão ao ligar o PC</span>
-          <span class="drive-feature-chip">✓ Sem senha salva no arquivo baixado</span>
-        </div>
-        <p>Escolha a pasta principal do QNAP e uma letra fixa igual em todos os PCs (ex: <strong>Y:</strong>). <strong>Dica SolidWorks / CAD:</strong> para arquivos multi-referenciais (<code>.SLDASM</code> / <code>.SLDDRW</code>), mapeie sempre a <strong>Pasta Principal</strong> (ex: <code>/Servidor Eco</code>) na mesma letra em todos os computadores, evitando perder endereços de peças entre subpastas.</p>
+    const androidStoreUrl = 'https://play.google.com/store/apps/details?id=com.github.catfriend1.syncthingandroid';
+    const iosStoreUrl = 'https://apps.apple.com/app/m%C3%B6bius-sync/id1539203216';
 
-        <div class="form-group" style="margin-bottom:8px">
-          <label for="drvPathSel">Pasta ou Subdiretório de Destino</label>
-          <select id="drvPathSel">
-            ${pathCandidates.map((o) => `<option value="${escapeHtml(o.path)}" ${o.path === startPath ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
-          </select>
-        </div>
+    showModal('📲 Instalar ServLynx — PC ou Celular (Rápido e Fácil)', `
+      <div class="install-tab-bar" role="tablist">
+        <button type="button" class="install-tab-btn ${activeTab === 'pc' ? 'active' : ''}" id="tabInstPc">💻 Instalar no PC (Windows)</button>
+        <button type="button" class="install-tab-btn ${activeTab === 'mobile' ? 'active' : ''}" id="tabInstMobile">📱 Instalar no Celular</button>
+      </div>
 
-        <div class="drive-grid-2">
-          <div class="form-group" style="margin-bottom:0">
-            <label for="drvLetterSel">Letra do Drive Livre no Windows</label>
-            <select id="drvLetterSel">
-              ${letters.map((lt) => `<option value="${lt}" ${lt === savedLetter ? 'selected' : ''}>Unidade ${lt}: ${lt === 'Y' ? '(Padrão recomendado)' : ''}</option>`).join('')}
-            </select>
-            <small style="display:block;margin-top:3px;font-size:11px;color:var(--text-muted)">Escolha uma letra livre no seu PC (recomendado: Y:).</small>
-          </div>
-          <div class="form-group" style="margin-bottom:0">
-            <label for="drvModeSel">Modo de Conexão</label>
-            <select id="drvModeSel">
-              <option value="tailscale" selected>⚡ Acesso Direto Rápido — Tailscale + SMB (Recomendado)</option>
-              <option value="webdav">🌐 WebDAV Seguro HTTPS (Sem instalar Tailscale)</option>
-              <option value="smb">🏢 Rede Local QNAP SMB (Somente empresa)</option>
+      <!-- ===== ABA 1: PC (WINDOWS) ===== -->
+      <div id="instPanePc" class="${activeTab === 'pc' ? '' : 'hidden'}">
+        <div class="drive-option-card">
+          <h4>1. Mapear Drive <span id="drvLtrHead">${savedLetter}:</span> no Windows (Abrir e Salvar Direto)</h4>
+          <p>Baixe o instalador rápido e dê <strong>duplo clique</strong>. Em 1 minuto a pasta aparece em <em>Este Computador</em> para abrir no SolidWorks, Word, Excel e PDF sem baixar cópias.</p>
+          <div class="form-group" style="margin-bottom:8px">
+            <label for="drvPathSel">Pasta Principal do QNAP</label>
+            <select id="drvPathSel">
+              ${pathCandidates.map((o) => `<option value="${escapeHtml(o.path)}" ${o.path === startPath ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
             </select>
           </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="btn-primary" id="btnDlBatInstaller">📥 Baixar Instalador Rápido (${savedLetter}:)</button>
+          </div>
+          <div class="drive-steps-box" id="drvStepsBox"></div>
+
+          <details class="drive-ps-details">
+            <summary>⚙️ Opções avançadas (trocar letra, modo WebDAV/SMB, desinstalar, PowerShell)</summary>
+            <div class="drive-grid-2" style="margin-top:10px">
+              <div class="form-group" style="margin-bottom:0">
+                <label for="drvLetterSel">Letra do Drive</label>
+                <select id="drvLetterSel">
+                  ${letters.map((lt) => `<option value="${lt}" ${lt === savedLetter ? 'selected' : ''}>Unidade ${lt}: ${lt === 'Y' ? '(Padrão recomendado)' : ''}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-group" style="margin-bottom:0">
+                <label for="drvModeSel">Modo de Conexão</label>
+                <select id="drvModeSel">
+                  <option value="tailscale" selected>⚡ Tailscale + SMB3 (Mais rápido)</option>
+                  <option value="webdav">🌐 WebDAV HTTPS (Sem Tailscale)</option>
+                  <option value="smb">🏢 Rede Local da Empresa (SMB)</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-group" style="margin:8px 0">
+              <label for="drvLabelInput">Nome do Drive no Windows</label>
+              <input type="text" id="drvLabelInput" maxlength="48" value="${escapeHtml(defaultDriveLabel(startPath))}" placeholder="Ex: ServLynx - Servidor Eco" />
+            </div>
+            <label class="perm-check" style="margin-bottom:6px;display:flex;align-items:center;gap:8px;font-size:12.5px">
+              <input type="checkbox" id="chkDrvAutoStart" checked />
+              <span>Reconectar automaticamente ao ligar o Windows</span>
+            </label>
+            <label class="perm-check" style="margin-bottom:10px;display:flex;align-items:center;gap:8px;font-size:12.5px">
+              <input type="checkbox" id="chkDrvDesktopShortcut" checked />
+              <span>Criar atalho na Área de Trabalho</span>
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+              <button type="button" class="btn-secondary" id="btnDlUnmountBat">🔌 Baixar Desinstalador (${savedLetter}:)</button>
+            </div>
+            <label style="font-size:11.5px;font-weight:600">Se o navegador bloquear o arquivo .bat, cole no PowerShell:</label>
+            <div class="copy-row">
+              <input type="text" readonly id="drvPsOneLiner" value="" />
+              <button type="button" class="btn-sm" id="btnCopyPsOneLiner">Copiar</button>
+            </div>
+          </details>
         </div>
 
-        <div class="form-group" style="margin-bottom:8px">
-          <label for="drvLabelInput">Nome do Drive no "Este Computador"</label>
-          <input type="text" id="drvLabelInput" maxlength="48" value="${escapeHtml(defaultDriveLabel(startPath))}" placeholder="Ex: ServLynx - Comercial" />
+        <div class="drive-option-card">
+          <h4>2. Sincronizar Pastas no PC (Funciona Offline)</h4>
+          <p>Escolha quais pastas do QNAP (incluindo sua <strong>Pasta Privada</strong>, se tiver) quer manter em sincronia automática no seu PC — sempre preservando os arquivos mais recentes.</p>
+          <button type="button" class="btn-secondary" id="btnOpenSyncFromPc">🔄 Escolher Pastas para Sincronizar no PC</button>
         </div>
 
-        <label class="perm-check" style="margin-bottom:6px;display:flex;align-items:center;gap:8px;font-size:12.5px">
-          <input type="checkbox" id="chkDrvAutoStart" checked />
-          <span>Reconectar drive automaticamente ao ligar o Windows (Recomendado)</span>
-        </label>
+        <div class="drive-option-card" style="margin-bottom:0">
+          <h4>3. Ajuda Rápida (Vídeo &amp; Manual em PDF)</h4>
+          <div class="install-help-row">
+            <button type="button" class="btn-secondary" id="btnWatchDriveTutorial">🎬 Assistir Vídeo Tutorial</button>
+            <button type="button" class="btn-secondary" id="btnOpenManualPdf">📄 Abrir Manual em PDF</button>
+            <button type="button" class="btn-secondary" id="btnDlManualPdf">⬇️ Baixar Manual PDF</button>
+          </div>
+        </div>
+      </div>
 
-        <label class="perm-check" style="margin-bottom:10px;display:flex;align-items:center;gap:8px;font-size:12.5px">
-          <input type="checkbox" id="chkDrvDesktopShortcut" checked />
-          <span>Criar atalho também na Área de Trabalho do Windows</span>
-        </label>
-
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn-primary" id="btnDlBatInstaller">📥 Baixar Instalador do Drive (${savedLetter}:)</button>
-          <button type="button" class="btn-secondary" id="btnDlUnmountBat">🔌 Baixar Desinstalador (${savedLetter}:)</button>
-          <button type="button" class="btn-secondary" id="btnWatchDriveTutorial">🎬 Assistir Vídeo Tutorial</button>
+      <!-- ===== ABA 2: CELULAR (ANDROID / IPHONE) ===== -->
+      <div id="instPaneMobile" class="${activeTab === 'mobile' ? '' : 'hidden'}">
+        <div class="drive-option-card">
+          <h4>1. Instalar App ServLynx na Tela Inicial (1 toque)</h4>
+          <p>${isStandalone
+            ? 'O ServLynx já está instalado como aplicativo neste celular!'
+            : 'Acesse todas as suas pastas e sua <strong>Pasta Privada</strong> direto da tela inicial do celular, sem barra de navegador.'}</p>
+          <button type="button" class="btn-primary" id="btnPwaInstall" style="width:100%">${state.deferredInstallPrompt ? '📲 Instalar App no Celular Agora' : (isIos ? '📲 Como Instalar no iPhone / iPad (2 passos)' : '📲 Instalar App na Tela Inicial')}</button>
+          <div id="pwaInstallHint" class="hidden" style="margin-top:8px;font-size:12.5px;color:#0f172a;background:#fff;padding:10px 12px;border-radius:8px;border:1px solid var(--border)"></div>
         </div>
 
-        <div class="drive-steps-box" id="drvStepsBox">
-          <strong>Como instalar em 3 passos (1 única vez por computador):</strong>
-          <ol>
-            <li>Clique em <strong>Baixar Instalador do Drive</strong> acima e execute com <strong>duplo clique normal</strong>.</li>
-            <li>O instalador configura o Tailscale automaticamente (na 1ª vez aguarda o administrador clicar em <em>Aprovar</em> no painel) e protege perfis OpenVPN se existirem.</li>
-            <li>Digite sua senha do ServLynx 1 única vez (salva com segurança no Cofre do Windows, nunca no arquivo). Pronto: <strong id="drvLtrStep">${savedLetter}:</strong> abre direto com suas permissões exatas!</li>
-          </ol>
+        <div class="drive-option-card">
+          <h4>2. Sincronizar Pastas no Celular (Wi-Fi / 4G / Offline)</h4>
+          <p>Baixe o aplicativo oficial gratuito abaixo e depois toque em <strong>Escolher Pastas &amp; Parear Celular</strong>:</p>
+          <div class="store-btn-row">
+            <a href="${androidStoreUrl}" target="_blank" rel="noopener" class="store-btn android">🤖 Syncthing-Fork (Android)</a>
+            <a href="${iosStoreUrl}" target="_blank" rel="noopener" class="store-btn ios">🍎 Möbius Sync (iPhone)</a>
+          </div>
+          <button type="button" class="btn-primary" id="btnOpenSyncFromMobile" style="width:100%">🔄 Escolher Pastas &amp; Parear Celular Agora</button>
+          <div class="drive-steps-box" style="margin-top:10px">
+            <strong>3 passos rápidos:</strong>
+            <ol>
+              <li>Instale o app acima (Google Play ou App Store) e abra uma vez.</li>
+              <li>Copie o <em>ID do dispositivo</em> mostrado no app do celular.</li>
+              <li>Toque em <strong>Escolher Pastas &amp; Parear Celular</strong>, marque suas pastas e cole o ID!</li>
+            </ol>
+          </div>
         </div>
 
-        <details class="drive-ps-details">
-          <summary>⚡ Instalação alternativa via PowerShell (se o navegador bloquear .bat)</summary>
-          <p style="margin:6px 0">Copie o comando abaixo, cole no PowerShell do Windows (Win+R → <code>powershell</code>) e aperte Enter:</p>
-          <div class="copy-row">
-            <input type="text" readonly id="drvPsOneLiner" value="" />
-            <button type="button" class="btn-sm" id="btnCopyPsOneLiner">Copiar Comando</button>
+        <details class="drive-ps-details" style="margin-bottom:0">
+          <summary>🌐 Opção extra: Endereço WebDAV (app Arquivos / Solid Explorer)</summary>
+          <div style="margin-top:10px">
+            <label style="font-size:11.5px;font-weight:600">Endereço WebDAV:</label>
+            <div class="copy-row">
+              <input type="text" readonly value="${escapeHtml(buildDavUrl(startPath))}" id="drvDavUrl" />
+              <button type="button" class="btn-sm" id="btnCopyDav">Copiar</button>
+            </div>
+            <label style="font-size:11.5px;font-weight:600;margin-top:8px;display:block">Seu Usuário / Login:</label>
+            <div class="copy-row">
+              <input type="text" readonly value="${escapeHtml(userEmail)}" id="drvUser" />
+              <button type="button" class="btn-sm" id="btnCopyUser">Copiar</button>
+            </div>
+            <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn-sm" id="btnRotateDavKey">🔑 Gerar Nova Chave WebDAV</button>
+            </div>
+            <div id="drvRotatedKeyWrap" class="drive-key-box hidden">
+              <div><strong>Nova Chave WebDAV:</strong></div>
+              <div class="copy-row" style="margin-top:5px">
+                <input type="text" readonly id="drvRotatedKeyVal" value="" />
+                <button type="button" class="btn-sm" id="btnCopyDavKey">Copiar Chave</button>
+              </div>
+            </div>
           </div>
         </details>
       </div>
-
-      <div class="drive-option-card">
-        <h4>2. Endereço WebDAV Direto (Celular / Mac / Assistente Manual do Windows)</h4>
-        <p>Você também pode copiar o endereço WebDAV desta pasta para o app <strong>Arquivos</strong> (iPhone), Solid Explorer (Android), Finder (Mac) ou "Conectar a uma unidade de rede" do Windows:</p>
-        <label style="font-size:11.5px;font-weight:600">Endereço WebDAV da Pasta Selecionada:</label>
-        <div class="copy-row">
-          <input type="text" readonly value="${escapeHtml(buildDavUrl(startPath))}" id="drvDavUrl" />
-          <button type="button" class="btn-sm" id="btnCopyDav">Copiar</button>
-        </div>
-        <label style="font-size:11.5px;font-weight:600;margin-top:8px;display:block">Seu Usuário / Login:</label>
-        <div class="copy-row">
-          <input type="text" readonly value="${escapeHtml(userEmail)}" id="drvUser" />
-          <button type="button" class="btn-sm" id="btnCopyUser">Copiar</button>
-        </div>
-        <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn-sm" id="btnRotateDavKey">🔑 Gerar Nova Chave WebDAV (.bat)</button>
-          <span style="font-size:11.5px;color:var(--text-muted)">O conector <code>.bat</code> já usa uma chave exclusiva (nunca expõe sua senha principal).</span>
-        </div>
-        <div id="drvRotatedKeyWrap" class="drive-key-box hidden">
-          <div><strong>Nova Chave WebDAV gerada:</strong> <span style="font-size:11px">(baixe um novo .bat se você tinha mapeado antes)</span></div>
-          <div class="copy-row" style="margin-top:5px">
-            <input type="text" readonly id="drvRotatedKeyVal" value="" />
-            <button type="button" class="btn-sm" id="btnCopyDavKey">Copiar Chave</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="drive-option-card" style="margin-bottom:0">
-        <h4>3. Instalar como Aplicativo no Celular ou PC (PWA)</h4>
-        <p>${isStandalone
-          ? 'O ServLynx Drive já está instalado e rodando como aplicativo neste dispositivo!'
-          : 'Instale o ServLynx como um app próprio na Tela Inicial do celular ou Área de Trabalho do computador (sem barra de navegador).'}</p>
-        <button type="button" class="btn-primary" id="btnPwaInstall">${state.deferredInstallPrompt ? '📲 Instalar Aplicativo Agora' : (isIos ? '📲 Como Instalar no iPhone / iPad' : '📲 Instalar Aplicativo')}</button>
-        <div id="pwaInstallHint" class="hidden" style="margin-top:8px;font-size:12px;color:#0f172a;background:#fff;padding:8px 10px;border-radius:6px;border:1px solid var(--border)"></div>
-      </div>
     `, [{ text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }], true);
+
+    const setInstallTab = (tab) => {
+      activeTab = tab;
+      $('tabInstPc')?.classList.toggle('active', tab === 'pc');
+      $('tabInstMobile')?.classList.toggle('active', tab === 'mobile');
+      $('instPanePc')?.classList.toggle('hidden', tab !== 'pc');
+      $('instPaneMobile')?.classList.toggle('hidden', tab !== 'mobile');
+    };
+    if ($('tabInstPc')) $('tabInstPc').onclick = () => setInstallTab('pc');
+    if ($('tabInstMobile')) $('tabInstMobile').onclick = () => setInstallTab('mobile');
 
     let labelEdited = false;
     const buildInstallerUrl = (actionType, formatType = 'bat') => {
@@ -4745,44 +5196,28 @@
         $('drvLabelInput').value = defaultDriveLabel(selPath);
       }
       if ($('drvDavUrl')) $('drvDavUrl').value = buildDavUrl(selPath);
-      if ($('btnDlBatInstaller')) $('btnDlBatInstaller').textContent = `📥 Baixar Instalador do Drive (${ltr}:)`;
+      if ($('btnDlBatInstaller')) $('btnDlBatInstaller').textContent = `📥 Baixar Instalador Rápido (${ltr}:)`;
       if ($('btnDlUnmountBat')) $('btnDlUnmountBat').textContent = `🔌 Baixar Desinstalador (${ltr}:)`;
-      if ($('drvLtrStep')) $('drvLtrStep').textContent = `${ltr}:`;
-      if ($('drvFeatureChips')) {
-        $('drvFeatureChips').innerHTML = mode === 'tailscale'
-          ? `<span class="drive-feature-chip">✓ Tailscale + SMB3 Direto (Alta Velocidade)</span>
-             <span class="drive-feature-chip">✓ SolidWorks / AutoCAD / Office / PDF</span>
-             <span class="drive-feature-chip">✓ Permissões exatas por usuário e subpasta</span>
-             <span class="drive-feature-chip">✓ Reconexão ao ligar o PC</span>
-             <span class="drive-feature-chip">✓ Sem senha salva no arquivo baixado</span>`
-          : mode === 'smb'
-            ? `<span class="drive-feature-chip">✓ Rede Local QNAP SMB3</span>
-               <span class="drive-feature-chip">✓ Permissões exatas por usuário e subpasta</span>
-               <span class="drive-feature-chip">✓ Somente dentro da rede da empresa</span>`
-            : `<span class="drive-feature-chip">✓ WebClient + 4 GB + Pastas Grandes</span>
-               <span class="drive-feature-chip">✓ Qualquer lugar (sem instalar Tailscale)</span>
-               <span class="drive-feature-chip">✓ Chave exclusiva sem expor senha</span>
-               <span class="drive-feature-chip">✓ Reconexão ao ligar o PC</span>`;
-      }
+      if ($('drvLtrHead')) $('drvLtrHead').textContent = `${ltr}:`;
       if ($('drvStepsBox')) {
         $('drvStepsBox').innerHTML = mode === 'tailscale'
-          ? `<strong>Como instalar em 3 passos (1 única vez por computador):</strong>
+          ? `<strong>3 passos rápidos:</strong>
              <ol>
-               <li>Clique em <strong>Baixar Instalador do Drive</strong> acima e execute com <strong>duplo clique normal</strong>.</li>
-               <li>O instalador configura o Tailscale automaticamente (na 1ª vez aguarda o administrador clicar em <em>Aprovar</em> no painel) e protege perfis OpenVPN se existirem.</li>
-               <li>Digite sua senha do ServLynx 1 única vez (salva no Cofre do Windows, nunca no arquivo). Pronto: <strong>${ltr}:</strong> abre direto com suas permissões exatas!</li>
+               <li>Baixe o instalador acima e dê <strong>duplo clique</strong>.</li>
+               <li>Ele prepara o Tailscale automaticamente (na 1ª vez aguarda o admin aprovar o PC).</li>
+               <li>Digite sua senha do ServLynx 1 vez. Pronto: <strong>${ltr}:</strong> abre direto com suas permissões!</li>
              </ol>`
           : mode === 'smb'
-            ? `<strong>Como instalar na rede local da empresa:</strong>
+            ? `<strong>Na rede local da empresa:</strong>
                <ol>
-                 <li>Baixe o instalador e dê <strong>duplo clique normal</strong> estando na mesma rede do QNAP.</li>
-                 <li>Digite a senha do seu usuário QNAP 1 única vez. Pronto: <strong>${ltr}:</strong> abre no Explorer com suas permissões!</li>
+                 <li>Baixe o instalador e dê <strong>duplo clique</strong> na rede do QNAP.</li>
+                 <li>Digite sua senha QNAP 1 vez. Pronto: <strong>${ltr}:</strong> aparece no Explorer!</li>
                </ol>`
-            : `<strong>Como instalar em 3 passos (1 única vez por computador):</strong>
+            : `<strong>3 passos rápidos (WebDAV HTTPS):</strong>
                <ol>
-                 <li>Clique em <strong>Baixar Instalador do Drive</strong> acima e execute com <strong>duplo clique normal</strong> (não precisa usar "Executar como administrador").</li>
-                 <li>Se o Windows exibir SmartScreen ou UAC para ajustar o WebDAV (4 GB / timeout), clique em <em>"Mais informações" → "Executar assim mesmo"</em> e <em>Sim</em>.</li>
-                 <li>Pronto! O drive <strong>${ltr}:</strong> abre no Explorer, reconecta ao ligar o PC e aparece em <strong>Abrir / Salvar como</strong> de qualquer programa.</li>
+                 <li>Baixe o instalador e dê <strong>duplo clique normal</strong>.</li>
+                 <li>Confirme o aviso do Windows (UAC) para liberar arquivos grandes (4 GB).</li>
+                 <li>Pronto: <strong>${ltr}:</strong> aparece em <em>Este Computador</em>!</li>
                </ol>`;
       }
       if ($('drvPsOneLiner')) {
@@ -4799,31 +5234,29 @@
     $('drvLabelInput').oninput = () => { labelEdited = true; syncDrivePreview(); };
     syncDrivePreview();
 
-    $('btnCopyDav').onclick = () => copyTextToClipboard($('drvDavUrl').value, 'URL WebDAV copiada!');
-    $('btnCopyUser').onclick = () => copyTextToClipboard(userEmail, 'Usuário copiado!');
-    if ($('btnCopyPsOneLiner')) {
-      $('btnCopyPsOneLiner').onclick = () => copyTextToClipboard($('drvPsOneLiner').value, 'Comando PowerShell copiado!');
-    }
+    if ($('btnCopyDav')) $('btnCopyDav').onclick = () => copyTextToClipboard($('drvDavUrl').value, 'URL WebDAV copiada!');
+    if ($('btnCopyUser')) $('btnCopyUser').onclick = () => copyTextToClipboard(userEmail, 'Usuário copiado!');
+    if ($('btnCopyPsOneLiner')) $('btnCopyPsOneLiner').onclick = () => copyTextToClipboard($('drvPsOneLiner').value, 'Comando PowerShell copiado!');
 
-    $('btnRotateDavKey').onclick = async () => {
-      const btn = $('btnRotateDavKey');
-      btn.disabled = true;
-      btn.textContent = 'Gerando...';
-      try {
-        const res = await apiFetch('rotate_dav_key', { method: 'POST', json: {} });
-        $('drvRotatedKeyVal').value = res.dav_key || '';
-        $('drvRotatedKeyWrap').classList.remove('hidden');
-        toast('Nova chave WebDAV gerada com sucesso!', 'ok');
-      } catch (err) {
-        toast(err.message || 'Erro ao gerar nova chave.', 'err');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '🔑 Gerar Nova Chave WebDAV (.bat)';
-      }
-    };
-    if ($('btnCopyDavKey')) {
-      $('btnCopyDavKey').onclick = () => copyTextToClipboard($('drvRotatedKeyVal').value, 'Chave WebDAV copiada!');
+    if ($('btnRotateDavKey')) {
+      $('btnRotateDavKey').onclick = async () => {
+        const btn = $('btnRotateDavKey');
+        btn.disabled = true;
+        btn.textContent = 'Gerando...';
+        try {
+          const res = await apiFetch('rotate_dav_key', { method: 'POST', json: {} });
+          $('drvRotatedKeyVal').value = res.dav_key || '';
+          $('drvRotatedKeyWrap').classList.remove('hidden');
+          toast('Nova chave WebDAV gerada com sucesso!', 'ok');
+        } catch (err) {
+          toast(err.message || 'Erro ao gerar nova chave.', 'err');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '🔑 Gerar Nova Chave WebDAV';
+        }
+      };
     }
+    if ($('btnCopyDavKey')) $('btnCopyDavKey').onclick = () => copyTextToClipboard($('drvRotatedKeyVal').value, 'Chave WebDAV copiada!');
 
     const triggerBatDownload = (actionType) => {
       const selPath = $('drvPathSel')?.value || '/';
@@ -4838,8 +5271,8 @@
       a.remove();
       toast(
         actionType === 'unmount'
-          ? `Desinstalador do drive ${ltr}: baixado! Execute para remover.`
-          : `Instalador do drive ${ltr}: baixado! Execute o arquivo .bat no Windows.`,
+          ? `Desinstalador do drive ${ltr}: baixado!`
+          : `Instalador do drive ${ltr}: baixado! Dê duplo clique no arquivo.`,
         'ok'
       );
     };
@@ -4847,6 +5280,10 @@
     $('btnDlBatInstaller').onclick = () => triggerBatDownload('mount');
     $('btnDlUnmountBat').onclick = () => triggerBatDownload('unmount');
     if ($('btnWatchDriveTutorial')) $('btnWatchDriveTutorial').onclick = () => openDriveTutorialVideoModal();
+    if ($('btnOpenManualPdf')) $('btnOpenManualPdf').onclick = () => openUserManualPdfModal(false);
+    if ($('btnDlManualPdf')) $('btnDlManualPdf').onclick = () => openUserManualPdfModal(true);
+    if ($('btnOpenSyncFromPc')) $('btnOpenSyncFromPc').onclick = () => openSyncModal($('drvPathSel')?.value || '/Servidor Eco', 'pc');
+    if ($('btnOpenSyncFromMobile')) $('btnOpenSyncFromMobile').onclick = () => openSyncModal($('drvPathSel')?.value || '/Servidor Eco', 'mobile');
 
     $('btnPwaInstall').onclick = async () => {
       if (state.deferredInstallPrompt) {
@@ -4863,23 +5300,26 @@
       if (!hint) return;
       hint.classList.remove('hidden');
       if (isIos) {
-        hint.innerHTML = 'No <strong>Safari (iPhone/iPad)</strong>: toque no botão <strong>Compartilhar (⬆️)</strong> na barra inferior e escolha <strong>"Adicionar à Tela de Início"</strong>.';
+        hint.innerHTML = 'No <strong>Safari (iPhone/iPad)</strong>:<br>1. Toque no botão <strong>Compartilhar (⬆️)</strong> na barra inferior.<br>2. Escolha <strong>"Adicionar à Tela de Início"</strong> e pronto!';
       } else {
-        hint.innerHTML = 'No <strong>Chrome / Edge (Celular ou PC)</strong>: abra o menu do navegador (<strong>⋮</strong> ou ícone de instalação na barra de endereço) e clique em <strong>"Instalar aplicativo ServLynx Drive"</strong>.';
+        hint.innerHTML = 'No <strong>Chrome / Edge</strong>:<br>1. Toque no menu <strong>⋮</strong> (canto superior direito).<br>2. Toque em <strong>"Instalar app"</strong> ou <strong>"Adicionar à tela inicial"</strong>.';
       }
     };
   }
 
-  async function openSyncModal(explicitPath = null) {
+  async function openSyncModal(explicitPath = null, initialFocus = null) {
     const startPath = (explicitPath && explicitPath !== '/') ? explicitPath : (currentPath() !== '/' ? currentPath() : '/Servidor Eco');
     const selectedSet = new Set();
+    const androidStoreUrl = 'https://play.google.com/store/apps/details?id=com.github.catfriend1.syncthingandroid';
+    const iosStoreUrl = 'https://apps.apple.com/app/m%C3%B6bius-sync/id1539203216';
+    const privPath = (state.privateFolder?.path && !state.privateFolder.locked) ? state.privateFolder.path : '';
 
     showModal('🔄 Sincronizar Pastas — PC, QNAP e Celular', `
       <div class="drive-option-card">
         <h4>1. Escolha quais pastas do QNAP deseja sincronizar</h4>
         <p style="font-size:12px;margin-bottom:8px">
           Cada usuário vê e escolhe apenas as pastas liberadas para sua conta.
-          <strong>Atenção SolidWorks:</strong> para montagens editadas em equipe, prefira abrir direto pelo <code>Y:</code> (evita conflitos de arquivo). Para pastas individuais, documentos, PDFs e trabalho offline, a sincronização bidirecional funciona perfeitamente.
+          ${privPath ? `<button type="button" class="btn-sm" id="btnAddPrivToSync" style="margin-left:6px">🔒 Incluir Minha Pasta Privada (${escapeHtml(privPath)})</button>` : ''}
         </p>
         <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
           <input type="text" id="syncBrowsePath" value="${escapeHtml(startPath)}" style="flex:1;min-width:180px" placeholder="/Servidor Eco" />
@@ -4894,7 +5334,7 @@
         </div>
       </div>
 
-      <div class="drive-option-card">
+      <div class="drive-option-card ${initialFocus === 'pc' ? 'sync-focus-ring' : ''}" id="syncCardDriveY">
         <h4>Opção 1 — Sincronização Leve no PC via Drive Y: (Zero peso no QNAP)</h4>
         <p style="font-size:12px;margin-bottom:8px">Mantém uma pasta do seu PC sincronizada com a pasta escolhida no <code>Y:</code> (funciona offline e envia/recebe automaticamente sempre mantendo o arquivo <strong>mais recente</strong>). Versões substituídas ficam salvas em <code>_Historico_Sync</code>.</p>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -4906,7 +5346,7 @@
         </div>
       </div>
 
-      <div class="drive-option-card" style="margin-bottom:0">
+      <div class="drive-option-card ${initialFocus === 'mobile' ? 'sync-focus-ring' : ''}" id="syncCardSyncthing" style="margin-bottom:0">
         <h4>Opção 2 — Sincronização Contínua PC + Celular (Syncthing — Wi-Fi / 4G / Tailscale)</h4>
         <div id="syncStStatus" style="font-size:12px;margin-bottom:8px;color:var(--text-muted)">Verificando serviço Syncthing no QNAP...</div>
         <div id="syncQnapIdWrap" class="copy-row hidden" style="margin-bottom:10px">
@@ -4919,12 +5359,16 @@
             <p style="font-size:11.5px;margin:0 0 8px">Instala o Syncthing no PC, deixa você escolher a pasta local de cada pasta marcada acima e pareia automaticamente com o QNAP.</p>
             <button type="button" class="btn-primary" id="btnDlSyncthingPc">📥 Baixar Instalador Syncthing (PC)</button>
           </div>
-          <div style="background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px">
+          <div id="syncMobileBox" style="background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px">
             <strong style="font-size:12.5px;display:block;margin-bottom:4px">📱 No Celular (Android / iPhone)</strong>
-            <p style="font-size:11.5px;margin:0 0 6px">Instale <strong>Syncthing-Fork</strong> (Android) ou <strong>Möbius Sync</strong> (iPhone), copie o <em>ID do dispositivo</em> do app e cole abaixo:</p>
+            <div class="store-btn-row" style="margin:6px 0">
+              <a href="${androidStoreUrl}" target="_blank" rel="noopener" class="store-btn android" style="padding:6px 8px;font-size:11.5px">🤖 Android</a>
+              <a href="${iosStoreUrl}" target="_blank" rel="noopener" class="store-btn ios" style="padding:6px 8px;font-size:11.5px">🍎 iPhone</a>
+            </div>
+            <p style="font-size:11.5px;margin:0 0 6px">Copie o <em>ID do dispositivo</em> no app do celular e cole abaixo:</p>
             <input type="text" id="syncMobName" placeholder="Nome (ex: Celular Edson)" style="width:100%;margin-bottom:5px;font-size:12px" />
             <input type="text" id="syncMobId" placeholder="ID Syncthing (XXXXXXX-XXXXXXX-...)" style="width:100%;margin-bottom:6px;font-size:11.5px;font-family:Consolas,monospace" />
-            <button type="button" class="btn-secondary" id="btnPairMobile" style="width:100%">📱 Parear Celular com Pastas Selecionadas</button>
+            <button type="button" class="btn-primary" id="btnPairMobile" style="width:100%">📱 Parear Celular com Pastas Selecionadas</button>
           </div>
         </div>
         <div id="syncDevicesWrap" style="font-size:12px;border-top:1px solid var(--border);padding-top:8px">
@@ -4933,6 +5377,10 @@
         </div>
       </div>
     `, [{ text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }], true);
+
+    if (initialFocus === 'mobile') {
+      setTimeout(() => { $('syncMobileBox')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 150);
+    }
 
     const renderSelected = () => {
       const wrap = $('syncSelectedTags');
@@ -5066,6 +5514,13 @@
     };
 
     $('btnSyncBrowse').onclick = () => loadFolderChecks(($('syncBrowsePath')?.value || '/Servidor Eco').trim() || '/');
+    if ($('btnAddPrivToSync') && privPath) {
+      $('btnAddPrivToSync').onclick = () => {
+        selectedSet.add(privPath);
+        renderSelected();
+        toast('Pasta privada adicionada à lista de sincronização!', 'ok');
+      };
+    }
     $('btnSyncAddTyped').onclick = () => {
       const p = ($('syncBrowsePath')?.value || '').trim();
       if (!p || p === '/') {
@@ -5271,11 +5726,15 @@
     if ($('btnTopTutorialVideo')) $('btnTopTutorialVideo').onclick = () => openDriveTutorialVideoModal();
     $('btnSideConnectQnap').onclick = () => { toggleSidebar(false); openConnectQnapModal(); };
     $('btnSideDrive').onclick = () => { toggleSidebar(false); openDriveModal(); };
+    if ($('btnSideSync')) $('btnSideSync').onclick = () => { toggleSidebar(false); openSyncModal(); };
+    if ($('btnSidePrivateFolder')) $('btnSidePrivateFolder').onclick = () => { toggleSidebar(false); openPrivateFolderEntry(); };
     if ($('btnSideTutorialVideo')) $('btnSideTutorialVideo').onclick = () => { toggleSidebar(false); openDriveTutorialVideoModal(); };
+    if ($('btnSideManualPdf')) $('btnSideManualPdf').onclick = () => { toggleSidebar(false); openUserManualPdfModal(false); };
     $('btnSideUpload').onclick = () => { toggleSidebar(false); openUploadModal(); };
     $('btnHeroConnect').onclick = openConnectQnapModal;
     $('btnHeroUpload').onclick = () => openUploadModal();
     $('btnHeroInstallDrive').onclick = () => openDriveModal();
+    if ($('btnHeroPrivateFolder')) $('btnHeroPrivateFolder').onclick = () => openPrivateFolderEntry();
     if ($('btnTopAdminPanel')) $('btnTopAdminPanel').onclick = () => switchSection('qnap-users');
     if ($('btnHeroAdminPanel')) $('btnHeroAdminPanel').onclick = () => switchSection('qnap-users');
     document.querySelectorAll('[data-admin-tab]').forEach((btn) => {
@@ -5307,6 +5766,7 @@
         const t = b.dataset.new;
         if (t === 'folder') openNewFolderModal();
         if (t === 'file') openNewFileModal();
+        if (t === 'private-folder') openPrivateFolderEntry();
         if (t === 'share') openNewShareModal();
         if (t === 'subdir-share') openShareForPath(currentPath());
         if (t === 'user') openUserModal();
