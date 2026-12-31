@@ -20,6 +20,12 @@ import mimetypes
 import subprocess
 import re
 import fcntl
+import threading
+
+try:
+    import Queue as queue_mod
+except ImportError:
+    import queue as queue_mod
 
 try:
     from urllib import quote as urlquote
@@ -1524,9 +1530,10 @@ def handle_delete_qnap_user(payload):
     run_cmd(["/bin/deluser", uname])
     _update_qnap_admin_group(uname, False)
 
-    # Limpa eventuais entradas do usuario nas ACLs Samba
+    # Limpa eventuais entradas do usuario nas ACLs Samba e enfileira limpeza POSIX em segundo plano
     smb_all = parse_smb_shares()
     cleaned_acl = False
+    cleanup_dirs = []
     for sh_b, info in smb_all.items():
         v_users = list(info.get("valid_users") or [])
         w_list = list(info.get("write_list") or [])
@@ -1536,16 +1543,15 @@ def handle_delete_qnap_user(payload):
             v_users, w_list, r_list, inv_list = _apply_token_mode(
                 v_users, w_list, r_list, inv_list, uname, "none", protect_via_invalid=False
             )
-            _save_smb_share_acl(sh_b, v_users, w_list, r_list, inv_list, reload_smb=False, sync_users=[])
+            _save_smb_share_acl(sh_b, v_users, w_list, r_list, inv_list, reload_smb=False, sync_users=[], skip_posix_acl=True)
             cleaned_acl = True
-        try:
-            sh_dir = os.path.join(BASE_SHARE_DIR, sh_b)
-            if os.path.isdir(sh_dir) and os.path.exists("/usr/bin/setfacl"):
-                run_cmd(["/usr/bin/setfacl", "-R", "-x", "u:%s,d:u:%s" % (uname, uname), sh_dir])
-        except Exception:
-            pass
+        sh_dir = os.path.join(BASE_SHARE_DIR, sh_b)
+        if os.path.isdir(sh_dir) and os.path.exists("/usr/bin/setfacl"):
+            cleanup_dirs.append(sh_dir)
     if cleaned_acl:
         _reload_smb()
+    if cleanup_dirs:
+        _enqueue_acl_job(_cleanup_deleted_user_acls, (uname, cleanup_dirs), "cleanup_user=%s" % uname)
     return {"ok": True}
 
 
@@ -1586,6 +1592,57 @@ def _remove_token(lst, tok):
     return [x for x in lst if x != tok]
 
 
+_ACL_QUEUE = queue_mod.Queue()
+_ACL_WORKER_LOCK = threading.Lock()
+_ACL_WORKER_STARTED = False
+
+
+def _acl_worker_loop():
+    while True:
+        fn, args, label = _ACL_QUEUE.get()
+        try:
+            log("[ACL-BG] Iniciando: %s" % label)
+            fn(*args)
+            log("[ACL-BG] Concluido: %s" % label)
+        except Exception as exc:
+            log("[ACL-BG] Erro em %s: %s" % (label, exc))
+        finally:
+            _ACL_QUEUE.task_done()
+
+
+def _enqueue_acl_job(fn, args, label):
+    global _ACL_WORKER_STARTED
+    with _ACL_WORKER_LOCK:
+        if not _ACL_WORKER_STARTED:
+            t = threading.Thread(target=_acl_worker_loop)
+            t.daemon = True
+            t.start()
+            _ACL_WORKER_STARTED = True
+    _ACL_QUEUE.put((fn, args, label))
+
+
+def _dir_has_user_acl(target_dir, uname):
+    if not os.path.isdir(target_dir) or not os.path.exists("/usr/bin/getfacl"):
+        return True
+    try:
+        rc_g, out_g, _ = run_cmd(["/usr/bin/getfacl", target_dir])
+        if rc_g != 0:
+            return True
+        return ("user:%s:" % uname) in out_g
+    except Exception:
+        return True
+
+
+def _cleanup_deleted_user_acls(uname, share_dirs):
+    for sh_dir in share_dirs:
+        if not _dir_has_user_acl(sh_dir, uname):
+            continue
+        try:
+            run_cmd(["/usr/bin/setfacl", "-R", "-x", "u:%s,d:u:%s" % (uname, uname), sh_dir])
+        except Exception as exc:
+            log("[ACL-BG] setfacl -x falhou em %s para %s: %s" % (sh_dir, uname, exc))
+
+
 def _reload_smb():
     """Recarrega smb.conf no QTS sem derrubar conexoes SMB ativas."""
     smbctl = "/usr/local/samba/bin/smbcontrol"
@@ -1597,7 +1654,7 @@ def _reload_smb():
     return rc == 0
 
 
-def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_users, comment=None, reload_smb=True, sync_users=None):
+def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_users, comment=None, reload_smb=True, sync_users=None, async_acl=True, skip_posix_acl=False):
     name_b = b_str(share_name).strip()
     if not name_b or not os.path.exists("/sbin/setcfg"):
         return False, "setcfg indisponivel ou pasta invalida"
@@ -1633,7 +1690,15 @@ def _save_smb_share_acl(share_name, valid_users, write_list, read_list, invalid_
 
     for c in cmds:
         run_cmd(c)
-    _sync_share_posix_acl(target_dir, write_list, read_list, only_users=sync_users)
+    if not skip_posix_acl:
+        if async_acl:
+            _enqueue_acl_job(
+                _sync_share_posix_acl,
+                (target_dir, list(write_list), list(read_list), list(sync_users) if sync_users is not None else None),
+                "share=%s" % name_b
+            )
+        else:
+            _sync_share_posix_acl(target_dir, write_list, read_list, only_users=sync_users)
     if reload_smb:
         _reload_smb()
     return True, None
@@ -1719,6 +1784,8 @@ def _sync_user_path_acls(uname, share_root_modes, path_access):
         has_allowed_sub = any(m in ("rw", "ro") for _, m in rules)
 
         if rmode == "none" and not has_allowed_sub:
+            if not _dir_has_user_acl(sh_dir, uname):
+                continue
             try:
                 run_cmd(["/usr/bin/setfacl", "-R", "-x", "u:%s,d:u:%s" % (uname, uname), sh_dir])
                 changed = True
@@ -1865,6 +1932,7 @@ def handle_set_qnap_user_access(payload):
     groups = _read_qnap_groups()
     user_is_admin = (uname == "admin" or uname in groups.get("administrators", []))
 
+    has_granular = (not user_is_admin) and (payload.get("path_access") is not None or payload.get("share_root_modes") is not None)
     updated_count = 0
     for sh_name, raw_mode in share_access.items():
         sh_b = b_str(sh_name).strip()
@@ -1885,18 +1953,24 @@ def handle_set_qnap_user_access(payload):
         v_users, w_list, r_list, inv_list = _apply_token_mode(
             v_users, w_list, r_list, inv_list, uname, mode, protect_via_invalid=has_group_grant
         )
-        ok, err = _save_smb_share_acl(sh_b, v_users, w_list, r_list, inv_list, reload_smb=False, sync_users=[uname])
+        ok, err = _save_smb_share_acl(
+            sh_b, v_users, w_list, r_list, inv_list,
+            reload_smb=False, sync_users=[uname], async_acl=True, skip_posix_acl=has_granular
+        )
         if not ok:
             return {"ok": False, "error": err or "Falha ao atualizar ACL"}
         updated_count += 1
 
-    acl_synced = False
-    if not user_is_admin and (payload.get("path_access") is not None or payload.get("share_root_modes") is not None):
-        acl_synced = _sync_user_path_acls(uname, payload.get("share_root_modes") or {}, payload.get("path_access") or {})
+    if has_granular:
+        _enqueue_acl_job(
+            _sync_user_path_acls,
+            (uname, dict(payload.get("share_root_modes") or {}), dict(payload.get("path_access") or {})),
+            "user=%s" % uname
+        )
 
-    if updated_count > 0 or acl_synced:
+    if updated_count > 0:
         _reload_smb()
-    return {"ok": True, "username": uname, "updated_shares": updated_count, "path_acls_synced": acl_synced}
+    return {"ok": True, "username": uname, "updated_shares": updated_count, "path_acls_queued": has_granular}
 
 
 def handle_set_share_access(payload):
