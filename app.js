@@ -393,20 +393,47 @@
   }
 
   // ==================== LOGIN & SESSÃO ====================
+  function showLandingScreen() {
+    $('appShell')?.classList.add('hidden');
+    $('loginScreen')?.classList.add('hidden');
+    $('landingScreen')?.classList.remove('hidden');
+    if (window.location.hash === '#login') {
+      try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch {}
+    }
+    window.scrollTo(0, 0);
+  }
+
+  function showLoginScreen() {
+    $('appShell')?.classList.add('hidden');
+    $('landingScreen')?.classList.add('hidden');
+    $('loginScreen')?.classList.remove('hidden');
+    setTimeout(() => { $('loginEmail')?.focus(); }, 60);
+  }
+
   async function checkHealthForLogin() {
     try {
       const data = await apiFetch('health');
       const pill = $('loginBridgeStatus');
+      const lpDot = $('lpBridgeDot');
+      const lpTxt = $('lpBridgeText');
       state.bridgeOnline = !!data.bridge_online;
       if (data.bridge_online) {
-        pill.className = 'status-pill online';
-        pill.innerHTML = '<span class="dot"></span> QNAP NAS Conectado Online';
+        if (pill) {
+          pill.className = 'status-pill online';
+          pill.innerHTML = '<span class="dot"></span> QNAP NAS Conectado Online';
+        }
+        if (lpDot) lpDot.className = 'lp-status-dot';
+        if (lpTxt) lpTxt.textContent = 'QNAP NAS Online';
       } else {
-        pill.className = 'status-pill offline';
-        pill.innerHTML = '<span class="dot"></span> Aguardando conector do QNAP...';
+        if (pill) {
+          pill.className = 'status-pill offline';
+          pill.innerHTML = '<span class="dot"></span> Aguardando conector do QNAP...';
+        }
+        if (lpDot) lpDot.className = 'lp-status-dot offline';
+        if (lpTxt) lpTxt.textContent = 'Aguardando QNAP...';
       }
     } catch {
-      // ignora silenciosamente na tela de login
+      // ignora silenciosamente na tela de login/landing
     }
   }
 
@@ -416,14 +443,13 @@
     state.privateFolder = null;
     state.userContactEmail = '';
     localStorage.removeItem('servlynx_token');
-    $('appShell').classList.add('hidden');
-    $('loginScreen').classList.remove('hidden');
+    showLoginScreen();
   }
 
   async function initSession() {
     if (!state.token) {
-      $('loginScreen').classList.remove('hidden');
-      $('appShell').classList.add('hidden');
+      if (window.location.hash === '#login') showLoginScreen();
+      else showLandingScreen();
       checkHealthForLogin();
       return;
     }
@@ -436,14 +462,18 @@
     }
   }
 
-  function enterApp(user, bridgeOnline) {
+  function enterApp(user, bridgeOnline, opts = {}) {
     state.user = user;
     state.bridgeOnline = !!bridgeOnline;
-    $('loginScreen').classList.add('hidden');
+    const isPersonal = (user?.account_type || 'corporate') === 'personal';
+    $('landingScreen')?.classList.add('hidden');
+    $('loginScreen')?.classList.add('hidden');
     $('appShell').classList.remove('hidden');
 
     $('topUserName').textContent = user.name || user.email;
-    $('topUserRole').textContent = user.role === 'admin' ? 'Administrador Total' : 'Usuário';
+    $('topUserRole').textContent = user.role === 'admin'
+      ? 'Administrador Total'
+      : (isPersonal ? 'Conta Particular' : 'Usuário Corporativo');
     $('userAvatar').textContent = (user.name || user.email || 'U')[0].toUpperCase();
 
     const hasAdminAccess =
@@ -454,16 +484,276 @@
     document.querySelectorAll('.admin-only').forEach((el) => {
       el.classList.toggle('hidden', !hasAdminAccess);
     });
+    document.querySelectorAll('.corp-only').forEach((el) => {
+      el.classList.toggle('hidden', isPersonal);
+    });
     if ($('adminSidebarSection')) {
       $('adminSidebarSection').classList.toggle('hidden', !hasAdminAccess);
+    }
+    if (isPersonal) {
+      const heroTitle = document.querySelector('#driveHeroBox .drive-hero-title');
+      if (heroTitle) heroTitle.textContent = 'Sua Nuvem Particular ServLynx';
     }
 
     updateBridgeBadge(bridgeOnline);
     renderTabs();
     loadSharesSidebar();
-    loadPrivateFolderStatus();
-    navigateTo('/', false);
+    loadPrivateFolderStatus().then(() => {
+      if (opts.openAfterPath) {
+        navigateTo(opts.openAfterPath, false);
+      } else if (isPersonal && state.privateFolder?.path && !state.privateFolder.locked) {
+        navigateTo(state.privateFolder.path, false);
+      }
+    });
+    navigateTo(opts.openAfterPath || '/', false);
     refreshStatusLoop();
+  }
+
+  function openPublicMobileInstallModal() {
+    const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    const androidStoreUrl = 'https://play.google.com/store/apps/details?id=com.github.catfriend1.syncthingandroid';
+    const iosStoreUrl = 'https://apps.apple.com/app/m%C3%B6bius-sync/id1539203216';
+
+    showModal('📲 Instalar ServLynx no Celular (Sem Precisar Logar)', `
+      <div class="drive-option-card">
+        <h4>1. Instalar App ServLynx na Tela Inicial</h4>
+        <p>${isStandalone
+          ? 'O ServLynx já está instalado como aplicativo neste celular!'
+          : 'Baixe direto para a tela inicial do seu Android ou iPhone — depois crie sua Pasta Particular ou entre com sua conta.'}</p>
+        <button type="button" class="btn-primary" id="btnPubPwaInstall" style="width:100%">
+          ${state.deferredInstallPrompt ? '📲 Instalar App Agora (1 toque)' : (isIos ? '📲 Como Instalar no iPhone / iPad' : '📲 Instalar App na Tela Inicial')}
+        </button>
+        <div id="pubPwaHint" class="hidden" style="margin-top:8px;font-size:12.5px;color:#0f172a;background:#fff;padding:10px 12px;border-radius:8px;border:1px solid var(--border)"></div>
+      </div>
+
+      <div class="drive-option-card">
+        <h4>2. Baixar App para Cópia Completa (WhatsApp &amp; Câmera)</h4>
+        <p>Para copiar pastas inteiras do celular (ex.: fotos, vídeos e áudios do <strong>WhatsApp</strong> e <strong>Câmera</strong>) automaticamente para sua pasta particular no QNAP:</p>
+        <div class="store-btn-row">
+          <a href="${androidStoreUrl}" target="_blank" rel="noopener" class="store-btn android">🤖 Syncthing-Fork (Android)</a>
+          <a href="${iosStoreUrl}" target="_blank" rel="noopener" class="store-btn ios">🍎 Möbius Sync (iPhone)</a>
+        </div>
+        <div class="drive-steps-box" style="margin-top:8px">
+          <strong>No Android:</strong> após criar sua conta particular, adicione a pasta <code>Android/media/com.whatsapp/WhatsApp/Media</code> ou <code>DCIM/Camera</code> no Syncthing-Fork e pareie em 1 minuto!
+        </div>
+      </div>
+
+      <div class="drive-option-card" style="margin-bottom:0;background:#ecfdf5;border-color:#a7f3d0">
+        <h4>3. Já quer criar sua Pasta Particular agora?</h4>
+        <p style="color:#065f46">Sem depender de administrador: crie sua conta particular isolada com senha e comece a enviar seus arquivos na hora.</p>
+        <button type="button" class="btn-primary" id="btnPubGoRegister" style="width:100%">🔒 Criar Minha Pasta Particular Agora</button>
+      </div>
+    `, [{ text: 'Fechar', cls: 'btn-secondary', onClick: closeModal }], true);
+
+    if ($('btnPubPwaInstall')) {
+      $('btnPubPwaInstall').onclick = async () => {
+        if (state.deferredInstallPrompt) {
+          state.deferredInstallPrompt.prompt();
+          const choice = await state.deferredInstallPrompt.userChoice;
+          state.deferredInstallPrompt = null;
+          if (choice?.outcome === 'accepted') {
+            toast('App ServLynx instalado na tela inicial!', 'ok');
+          }
+          return;
+        }
+        const hint = $('pubPwaHint');
+        if (!hint) return;
+        hint.classList.remove('hidden');
+        if (isIos) {
+          hint.innerHTML = 'No <strong>Safari (iPhone/iPad)</strong>:<br>1. Toque no botão <strong>Compartilhar (⬆️)</strong> na barra inferior.<br>2. Escolha <strong>"Adicionar à Tela de Início"</strong> e pronto!';
+        } else {
+          hint.innerHTML = 'No <strong>Chrome / Edge (Android)</strong>:<br>1. Toque no menu <strong>⋮</strong> (canto superior direito).<br>2. Toque em <strong>"Instalar app"</strong> ou <strong>"Adicionar à tela inicial"</strong>.';
+        }
+      };
+    }
+    if ($('btnPubGoRegister')) {
+      $('btnPubGoRegister').onclick = () => {
+        closeModal();
+        openPersonalRegisterModal();
+      };
+    }
+  }
+
+  const PRIVATE_FOLDER_TERMS_HTML = (chkId) => `
+    <div class="terms-box-wrap">
+      <div class="terms-box-title">📜 Termo de Uso — Pasta Particular ServLynx (Lynx EMS · v1.0)</div>
+      <div class="terms-scroll-box">
+        <ol>
+          <li><strong>Privacidade e sem acesso pela Lynx:</strong> a <strong>Lynx EMS</strong> não tem acesso aos arquivos armazenados na sua Pasta Particular pelo aplicativo. O acesso é exclusivo do titular mediante sua senha.</li>
+          <li><strong>Perda de senha e e-mail inválido:</strong> a recuperação de senha é feita exclusivamente por envio de senha temporária para o e-mail cadastrado. Caso você perca a senha e não consiga recuperá-la porque o e-mail ficou inválido ou inacessível, a <strong>Lynx EMS não tem responsabilidade</strong> sobre a perda do acesso ou dos arquivos.</li>
+          <li><strong>Fase de testes e desenvolvimento (gratuito):</strong> este recurso é disponibilizado <strong>gratuitamente em fase de testes e desenvolvimento (Beta)</strong>.</li>
+          <li><strong>Segurança e sem garantia de permanência:</strong> o ServLynx integra controles de segurança e isolamento de dados, porém <strong>não oferece garantia de permanência, disponibilidade contínua ou guarda definitiva dos arquivos</strong>. Mantenha sempre cópia de segurança dos seus arquivos importantes em outro local.</li>
+        </ol>
+      </div>
+      <label class="terms-accept-label" for="${chkId}">
+        <input type="checkbox" id="${chkId}" />
+        <span>Li e aceito o Termo de Uso da Pasta Particular (Lynx EMS)</span>
+      </label>
+    </div>
+  `;
+
+  function openPersonalRegisterModal() {
+    showModal('🔒 Criar Conta & Pasta Particular (Uso Pessoal)', `
+      <div class="drive-steps-box" style="margin-top:0;margin-bottom:12px">
+        <strong>Acesso particular 100% isolado da empresa</strong>
+        Crie sua conta agora sem precisar de aprovação: nasce automaticamente sua <strong>Pasta Particular com senha</strong> na raiz do QNAP, com subpastas livres e sem nenhum acesso às pastas corporativas.
+      </div>
+      <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px">
+        <div class="form-group">
+          <label for="regName">Nome Completo</label>
+          <input type="text" id="regName" placeholder="Ex: Maria Souza" autocomplete="name" />
+        </div>
+        <div class="form-group">
+          <label for="regPhone">WhatsApp (opcional)</label>
+          <input type="text" id="regPhone" placeholder="Ex: 5531999999999" autocomplete="tel" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label for="regEmail">Seu E-mail Válido (obrigatório para login e recuperação)</label>
+        <input type="email" id="regEmail" placeholder="voce@email.com" autocomplete="email" />
+      </div>
+      <div class="form-group">
+        <label for="regFolderName">Nome da Sua Pasta Particular no QNAP</label>
+        <input type="text" id="regFolderName" maxlength="40" placeholder="Ex: Particular - Maria" />
+      </div>
+      <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px">
+        <div class="form-group">
+          <label for="regAccPass">Senha da Conta (mín. 8 caracteres)</label>
+          <div class="password-wrap">
+            <input type="password" id="regAccPass" autocomplete="new-password" placeholder="Mínimo 8 caracteres" />
+            <button type="button" id="btnToggleRegPass" class="btn-eye" title="Mostrar/ocultar">👁</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="regAccPassConfirm">Confirmar Senha</label>
+          <input type="password" id="regAccPassConfirm" autocomplete="new-password" placeholder="Repita a senha" />
+        </div>
+      </div>
+      <label class="perm-check" style="margin-bottom:8px;display:flex;align-items:center;gap:8px;font-size:12.5px">
+        <input type="checkbox" id="chkRegSeparateFolderPass" />
+        <span>Quero definir uma senha diferente só para trancar a Pasta Particular</span>
+      </label>
+      <div id="regFolderPassWrap" class="two-col-grid hidden" style="grid-template-columns:1fr 1fr;gap:10px">
+        <div class="form-group">
+          <label for="regFolderPass">Senha da Pasta (mín. 6 caracteres)</label>
+          <input type="password" id="regFolderPass" autocomplete="new-password" placeholder="Senha da pasta" />
+        </div>
+        <div class="form-group">
+          <label for="regFolderPassConfirm">Confirmar Senha da Pasta</label>
+          <input type="password" id="regFolderPassConfirm" autocomplete="new-password" placeholder="Repita a senha da pasta" />
+        </div>
+      </div>
+      ${PRIVATE_FOLDER_TERMS_HTML('chkRegAcceptTerms')}
+      <div id="regPersonalErr" class="login-error hidden"></div>
+    `, [
+      { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
+      { text: '🔒 Criar e Entrar Agora', cls: 'btn-primary', onClick: () => submitPersonalRegister() }
+    ]);
+
+    let folderEdited = false;
+    $('regFolderName')?.addEventListener('input', () => { folderEdited = true; });
+    $('regName')?.addEventListener('input', () => {
+      if (folderEdited) return;
+      const first = String($('regName')?.value || '').trim().split(/\s+/)[0].replace(/[^a-zA-Z0-9_\-]/g, '');
+      if ($('regFolderName')) $('regFolderName').value = first ? `Particular - ${first}` : '';
+    });
+    $('btnToggleRegPass')?.addEventListener('click', () => {
+      const inp = $('regAccPass');
+      if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+    });
+    $('chkRegSeparateFolderPass')?.addEventListener('change', (ev) => {
+      $('regFolderPassWrap')?.classList.toggle('hidden', !ev.target.checked);
+    });
+
+    const showErr = (msg) => {
+      const el = $('regPersonalErr');
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    };
+
+    const submitPersonalRegister = async () => {
+      $('regPersonalErr')?.classList.add('hidden');
+      const name = ($('regName')?.value || '').trim();
+      const email = ($('regEmail')?.value || '').trim();
+      const phone = ($('regPhone')?.value || '').trim();
+      const folder_name = ($('regFolderName')?.value || '').trim();
+      const account_password = $('regAccPass')?.value || '';
+      const account_password_confirm = $('regAccPassConfirm')?.value || '';
+      const sep = !!$('chkRegSeparateFolderPass')?.checked;
+      const folder_password = sep ? ($('regFolderPass')?.value || '') : account_password;
+      const folder_password_confirm = sep ? ($('regFolderPassConfirm')?.value || '') : account_password_confirm;
+
+      if (name.length < 2) { showErr('Informe seu nome completo.'); return; }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showErr('Informe um e-mail válido.'); return; }
+      if (folder_name.length < 2) { showErr('Informe o nome da sua pasta particular.'); return; }
+      if (account_password.length < 8) { showErr('A senha da conta deve ter no mínimo 8 caracteres.'); return; }
+      if (account_password !== account_password_confirm) { showErr('A confirmação da senha não confere.'); return; }
+      if (sep && (folder_password.length < 6 || folder_password !== folder_password_confirm)) {
+        showErr('Verifique a senha separada da pasta (mín. 6 caracteres, igual nos dois campos).');
+        return;
+      }
+      const terms_accepted = !!$('chkRegAcceptTerms')?.checked;
+      if (!terms_accepted) {
+        showErr('Você precisa ler e marcar a opção "Li e aceito o Termo de Uso da Pasta Particular (Lynx EMS)".');
+        return;
+      }
+
+      const footerBtns = document.querySelectorAll('#modalFooter button');
+      const submitBtn = footerBtns[footerBtns.length - 1];
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '⏳ Criando sua pasta...'; }
+
+      try {
+        const res = await apiFetch('register_personal', {
+          method: 'POST',
+          json: {
+            name,
+            email,
+            phone,
+            folder_name,
+            account_password,
+            account_password_confirm,
+            same_folder_password: !sep,
+            folder_password,
+            folder_password_confirm,
+            terms_accepted
+          }
+        });
+        state.token = res.token;
+        state.privateFolder = res.folder;
+        state.userContactEmail = email;
+        localStorage.setItem('servlynx_token', res.token);
+        closeModal();
+        enterApp(res.user, res.bridge_online, { openAfterPath: res.folder?.path || '/' });
+        setTimeout(() => {
+          showModal('✅ Sua Pasta Particular está Pronta!', `
+            <div class="cred-ok-box">
+              <strong>Bem-vindo(a), ${escapeHtml(res.user.name)}!</strong><br>
+              Sua pasta exclusiva <strong>${escapeHtml(res.folder?.share_name || folder_name)}</strong> já foi criada na raiz do QNAP e está aberta para você.
+            </div>
+            <p style="font-size:13px;color:var(--text-muted);margin:0">
+              Você já pode enviar arquivos/pastas inteiras agora pelo navegador ou instalar o acesso direto no seu <strong>PC ou Celular</strong> (inclusive para copiar fotos e pasta do WhatsApp no Android!).
+            </p>
+          `, [
+            {
+              text: '📂 Começar a Usar Aqui',
+              cls: 'btn-secondary',
+              onClick: closeModal
+            },
+            {
+              text: '📲 Instalar no PC ou Celular Agora',
+              cls: 'btn-primary',
+              onClick: () => { closeModal(); openDriveModal(res.folder?.path || '/'); }
+            }
+          ]);
+        }, 250);
+      } catch (e) {
+        showErr(e.message || 'Não foi possível criar a conta.');
+      } finally {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '🔒 Criar e Entrar Agora'; }
+      }
+    };
   }
 
   function isInsidePrivateFolder(path) {
@@ -546,6 +836,7 @@
           <input type="password" id="pfPassConfirm" autocomplete="new-password" placeholder="Repita a senha" />
         </div>
       </div>
+      ${PRIVATE_FOLDER_TERMS_HTML('chkPfAcceptTerms')}
       <div id="pfCreateErr" class="login-error hidden"></div>
     `, [
       { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
@@ -571,10 +862,15 @@
             if (errEl) { errEl.textContent = 'A confirmação da senha não confere.'; errEl.classList.remove('hidden'); }
             return;
           }
+          const terms_accepted = !!$('chkPfAcceptTerms')?.checked;
+          if (!terms_accepted) {
+            if (errEl) { errEl.textContent = 'Você precisa ler e aceitar o Termo de Uso da Pasta Particular (Lynx EMS).'; errEl.classList.remove('hidden'); }
+            return;
+          }
           try {
             const res = await apiFetch('private_folder_create', {
               method: 'POST',
-              json: { name, email, password, confirm_password }
+              json: { name, email, password, confirm_password, terms_accepted }
             });
             state.privateFolder = res.folder;
             state.userContactEmail = email;
@@ -1658,7 +1954,7 @@
     showModal('🎵 Playlist da Pasta Atual', `
       <div class="upload-queue-list" style="max-height:55vh">
         ${playlist.map((t, i) => `
-          <div class="upload-q-row" style="align-items:center;padding:8px 4px;cursor:pointer;${i === index ? 'background:#eff6ff;font-weight:700;color:#0067c0' : ''}" data-track-idx="${i}">
+          <div class="upload-q-row" style="align-items:center;padding:8px 4px;cursor:pointer;${i === index ? 'background:#ecfdf5;font-weight:700;color:#047857' : ''}" data-track-idx="${i}">
             <span>${i === index ? '🔊' : '🎵'} ${escapeHtml(t.name)}</span>
             <span style="color:var(--text-muted)">${formatBytes(t.size)}</span>
           </div>
@@ -1969,11 +2265,16 @@
   let contextMenuTargetDir = null;
 
   function buildShareSelectOptions(preferredDest) {
+    const isPersonal = (state.user?.account_type || 'corporate') === 'personal';
+    const privPath = (state.privateFolder?.path && !state.privateFolder.locked) ? state.privateFolder.path : '';
     const shares = (state.sharesCache || []).map((s) => '/' + (s.name || '').replace(/^\/+/, ''));
-    const fallbackShares = shares.length ? shares : ['/Public', '/Multimedia', '/Musica', '/Lynx', '/Download'];
+    const fallbackShares = isPersonal ? (privPath ? [privPath] : []) : (shares.length ? shares : ['/Servidor Eco', '/Public']);
     const optionsList = [];
     if (preferredDest && preferredDest !== '/') {
       optionsList.push({ value: preferredDest, label: `Pasta destino: ${preferredDest}` });
+    }
+    if (privPath && privPath !== preferredDest && !optionsList.some((o) => o.value === privPath)) {
+      optionsList.push({ value: privPath, label: `🔒 Minha Pasta Privada (${privPath})` });
     }
     const pa = state.user?.path_access || {};
     Object.entries(pa).forEach(([subPath, mode]) => {
@@ -2670,7 +2971,7 @@
     const cp = currentPath();
     const optionsList = buildShareSelectOptions(cp !== '/' && canWriteCurrentDir() ? cp : null);
 
-    showModal('⬆️ Enviar Fotos e Arquivos para o QNAP', `
+    showModal('⬆️ Enviar Arquivos ou Pasta Inteira para o QNAP', `
       <div class="upload-dest-box">
         <div class="form-group" style="margin-bottom:10px">
           <label for="upDestFolder">Pasta de destino no QNAP</label>
@@ -2680,30 +2981,59 @@
         </div>
         <div class="form-group" style="margin-bottom:0">
           <label for="upSubfolder">Criar ou enviar para subpasta (opcional)</label>
-          <input type="text" id="upSubfolder" placeholder="Ex: Fotos_Celular (deixe vazio para enviar direto na pasta)" />
+          <input type="text" id="upSubfolder" placeholder="Ex: Backup_WhatsApp ou Fotos_Celular" />
+          <div class="upload-preset-row">
+            <span style="font-size:11px;color:var(--text-muted);font-weight:600">Atalhos:</span>
+            <button type="button" class="upload-preset-chip" data-up-preset="Backup_WhatsApp">💬 Backup_WhatsApp</button>
+            <button type="button" class="upload-preset-chip" data-up-preset="Fotos_Celular">📸 Fotos_Celular</button>
+            <button type="button" class="upload-preset-chip" data-up-preset="Documentos">📄 Documentos</button>
+          </div>
         </div>
       </div>
 
+      <div id="upInnerDropZone" class="upload-drop-inner">
+        📥 Arraste <strong>arquivos</strong> ou uma <strong>pasta inteira</strong> do PC e solte aqui
+      </div>
+
       <div class="upload-pick-grid">
+        <button type="button" class="upload-pick-btn primary-pick" id="btnPickFolder">
+          <span class="upload-pick-ico">📂</span>
+          <span>Pasta Inteira (com subpastas)</span>
+        </button>
         <button type="button" class="upload-pick-btn" id="btnPickGallery">
           <span class="upload-pick-ico">🖼️</span>
           <span>Fotos e Vídeos (Galeria)</span>
-        </button>
-        <button type="button" class="upload-pick-btn" id="btnPickCamera">
-          <span class="upload-pick-ico">📷</span>
-          <span>Tirar Foto (Câmera)</span>
         </button>
         <button type="button" class="upload-pick-btn" id="btnPickAnyFile">
           <span class="upload-pick-ico">📄</span>
           <span>Qualquer Arquivo</span>
         </button>
-        <button type="button" class="upload-pick-btn" id="btnPickFolder">
-          <span class="upload-pick-ico">📂</span>
-          <span>Enviar Pasta</span>
+        <button type="button" class="upload-pick-btn" id="btnPickCamera">
+          <span class="upload-pick-ico">📷</span>
+          <span>Tirar Foto (Câmera)</span>
         </button>
       </div>
 
-      <div id="upQueueWrap" class="${(pendingUploadFiles.length || pendingUploadDirs.length) ? '' : 'hidden'}">
+      <details class="wa-sync-box">
+        <summary>💬 Como copiar TODA a pasta do WhatsApp / Câmera do celular</summary>
+        <p style="margin:6px 0;line-height:1.45">
+          Por segurança do celular (Android / iPhone), navegadores não podem varrer a pasta interna do WhatsApp sozinhos.
+          <strong>No Android</strong>, o app gratuito <strong>Syncthing-Fork</strong> faz a <strong>cópia automática e completa</strong> de tudo para sua pasta no QNAP!
+        </p>
+        <div class="wa-path-row">
+          <code>Android/media/com.whatsapp/WhatsApp/Media</code>
+          <button type="button" class="btn-sm" id="btnCopyWaPath">Copiar</button>
+        </div>
+        <div class="wa-path-row">
+          <code>DCIM/Camera</code>
+          <button type="button" class="btn-sm" id="btnCopyCamPath">Copiar</button>
+        </div>
+        <div style="margin-top:8px">
+          <button type="button" class="btn-primary" id="btnOpenWaSyncNow" style="width:100%">🔄 Parear Celular (Syncthing-Fork) para Cópia Completa</button>
+        </div>
+      </details>
+
+      <div id="upQueueWrap" class="${(pendingUploadFiles.length || pendingUploadDirs.length) ? '' : 'hidden'}" style="margin-top:10px">
         <div style="font-weight:600;font-size:12px;margin-bottom:6px" id="upQueueTitle"></div>
         <div class="upload-queue-list" id="upQueueList"></div>
       </div>
@@ -2729,6 +3059,38 @@
     $('btnPickCamera').onclick = () => $('cameraUploadInput').click();
     $('btnPickAnyFile').onclick = () => $('fileUploadInput').click();
     $('btnPickFolder').onclick = () => $('folderUploadInput').click();
+    $('modalBody').querySelectorAll('[data-up-preset]').forEach((chip) => {
+      chip.onclick = () => {
+        if ($('upSubfolder')) $('upSubfolder').value = chip.dataset.upPreset;
+      };
+    });
+    if ($('btnCopyWaPath')) $('btnCopyWaPath').onclick = () => copyTextToClipboard('Android/media/com.whatsapp/WhatsApp/Media', 'Caminho do WhatsApp copiado!');
+    if ($('btnCopyCamPath')) $('btnCopyCamPath').onclick = () => copyTextToClipboard('DCIM/Camera', 'Caminho da Câmera copiado!');
+    if ($('btnOpenWaSyncNow')) {
+      $('btnOpenWaSyncNow').onclick = () => {
+        const dest = $('upDestFolder')?.value || '/Servidor Eco';
+        closeModal();
+        openSyncModal(dest, 'mobile');
+      };
+    }
+    const dz = $('upInnerDropZone');
+    if (dz) {
+      dz.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add('drag-over'); });
+      dz.addEventListener('dragleave', (e) => { e.stopPropagation(); dz.classList.remove('drag-over'); });
+      dz.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dz.classList.remove('drag-over');
+        const rawEntries = Array.from(e.dataTransfer?.items || [])
+          .map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
+          .filter(Boolean);
+        const fallbackFiles = Array.from(e.dataTransfer?.files || []);
+        if (rawEntries.length || fallbackFiles.length) {
+          const { rawFiles, rawDirs } = await extractDropUploadEntries(rawEntries, fallbackFiles);
+          appendPendingUploadFiles(rawFiles, rawDirs);
+        }
+      });
+    }
   }
 
   function appendPendingUploadFiles(preparedList, extraDirs = []) {
@@ -3644,7 +4006,7 @@
           <tr>
             <td><strong>${escapeHtml(u.name)}</strong>${nasTag}</td>
             <td><div>${escapeHtml(u.email)}</div>${extraContact}</td>
-            <td><span class="badge ${u.role === 'admin' ? 'badge-admin' : 'badge-user'}">${u.role === 'admin' ? 'Admin' : 'Usuário'}</span></td>
+            <td><span class="badge ${u.role === 'admin' ? 'badge-admin' : (u.account_type === 'personal' ? 'badge-personal' : 'badge-user')}">${u.role === 'admin' ? 'Admin' : (u.account_type === 'personal' ? '🔒 Particular' : 'Usuário')}</span></td>
             <td style="max-width:260px;white-space:normal">${sharesHtml}</td>
             <td>${escapeHtml(permsTxt)}</td>
             <td><span class="badge ${u.active ? 'badge-ok' : 'badge-off'}">${u.active ? 'Ativo' : 'Bloqueado'}</span></td>
@@ -3901,7 +4263,7 @@
         </div>
       </div>
 
-      <label class="perm-check" style="margin-top:8px;background:#eff6ff;border-color:#bfdbfe">
+      <label class="perm-check" style="margin-top:8px;background:#ecfdf5;border-color:#a7f3d0">
         <input type="checkbox" id="chkSyncQnap" checked /> ${isEdit
           ? 'Sincronizar conta, senha e permissões de pastas automaticamente no QNAP NAS'
           : 'Criar automaticamente este usuário no QNAP NAS (Linux + rede Windows/Samba + pastas permitidas)'}
@@ -4305,7 +4667,7 @@
       </div>
 
       <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">
-        <label class="perm-check" style="background:#eff6ff;border-color:#bfdbfe">
+        <label class="perm-check" style="background:#ecfdf5;border-color:#a7f3d0">
           <input type="checkbox" id="chkCredEmail" ${defaultEmail.includes('@') ? 'checked' : ''} /> 📧 Enviar por E-mail (suporte@lynxems.com.br)
         </label>
         <label class="perm-check" style="background:#f0fdf4;border-color:#bbf7d0">
@@ -4866,7 +5228,7 @@
       <p style="margin-top:0">Pasta: <code>${escapeHtml(targetDir)}</code></p>
       <p id="cadPrewarmStatus" style="font-size:13px;margin:8px 0">Analisando referências SolidWorks/CAD na pasta...</p>
       <div style="width:100%;height:10px;background:var(--border);border-radius:999px;overflow:hidden;margin:10px 0">
-        <div id="cadPrewarmBar" style="width:0%;height:100%;background:var(--accent,#0067c0);transition:width .25s ease"></div>
+        <div id="cadPrewarmBar" style="width:0%;height:100%;background:var(--accent,#047857);transition:width .25s ease"></div>
       </div>
       <p style="font-size:12px;color:var(--text-muted);margin:0">
         Isso traz as peças e submontagens para o cache rápido do servidor, evitando lentidão ou erro de referência ao abrir o conjunto pelo Drive no Windows.
@@ -4980,8 +5342,12 @@
     const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
     const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
     const userEmail = state.user?.email || state.user?.username || '';
+    const isPersonalAcct = (state.user?.account_type || 'corporate') === 'personal';
+    const defaultMode = isPersonalAcct ? 'webdav' : 'tailscale';
     const cp = currentPath() || '/';
-    const rawTarget = (typeof explicitPath === 'string' && explicitPath.trim()) ? explicitPath.trim() : cp;
+    const rawTarget = (typeof explicitPath === 'string' && explicitPath.trim())
+      ? explicitPath.trim()
+      : (isPersonalAcct && state.privateFolder?.path ? state.privateFolder.path : cp);
     const recommendedRoot = getRecommendedDriveRoot(rawTarget);
     const isDeepSubdir = rawTarget !== '/' && rawTarget.split('/').filter(Boolean).length > 1;
     const startPath = isDeepSubdir ? recommendedRoot : rawTarget;
@@ -5052,9 +5418,9 @@
               <div class="form-group" style="margin-bottom:0">
                 <label for="drvModeSel">Modo de Conexão</label>
                 <select id="drvModeSel">
-                  <option value="tailscale" selected>⚡ Tailscale + SMB3 (Mais rápido)</option>
-                  <option value="webdav">🌐 WebDAV HTTPS (Sem Tailscale)</option>
-                  <option value="smb">🏢 Rede Local da Empresa (SMB)</option>
+                  <option value="tailscale" ${defaultMode === 'tailscale' ? 'selected' : ''}>⚡ Tailscale + SMB3 (Mais rápido)</option>
+                  <option value="webdav" ${defaultMode === 'webdav' ? 'selected' : ''}>🌐 WebDAV HTTPS (Sem Tailscale)</option>
+                  ${isPersonalAcct ? '' : '<option value="smb">🏢 Rede Local da Empresa (SMB)</option>'}
                 </select>
               </div>
             </div>
@@ -5123,6 +5489,9 @@
               <li>Copie o <em>ID do dispositivo</em> mostrado no app do celular.</li>
               <li>Toque em <strong>Escolher Pastas &amp; Parear Celular</strong>, marque suas pastas e cole o ID!</li>
             </ol>
+            <div style="margin-top:8px;padding-top:8px;border-top:1px dashed #cbd5e1;font-size:11.5px;color:#065f46">
+              💬 <strong>Cópia do WhatsApp (Android):</strong> no Syncthing-Fork, adicione a pasta <code>Android/media/com.whatsapp/WhatsApp/Media</code> para copiar automaticamente todas as fotos, vídeos e áudios para o QNAP!
+            </div>
           </div>
         </div>
 
@@ -5408,7 +5777,7 @@
       if (!listEl) return;
       listEl.innerHTML = '<span style="color:var(--text-muted)">Carregando subpastas...</span>';
       try {
-        const res = await apiFetch('files', { query: { path: targetDir } });
+        const res = await apiFetch('files', { query: `path=${encodeURIComponent(targetDir)}` });
         const dirs = (res.items || []).filter((it) => it.is_dir);
         if (!dirs.length) {
           listEl.innerHTML = `<span style="color:var(--text-muted)">Nenhuma subpasta em <code>${escapeHtml(targetDir)}</code>. Clique em "Adicionar esta pasta" acima para sincronizar ela mesma.</span>`;
@@ -5676,6 +6045,49 @@
 
   // ==================== EVENTOS DE UI ====================
   function bindEvents() {
+    // Landing Page & Login Navigation
+    document.querySelectorAll('[data-lp-action="login"]').forEach((b) => {
+      b.onclick = () => showLoginScreen();
+    });
+    document.querySelectorAll('[data-lp-action="register-personal"]').forEach((b) => {
+      b.onclick = () => openPersonalRegisterModal();
+    });
+    document.querySelectorAll('[data-lp-action="install-mobile"]').forEach((b) => {
+      b.onclick = () => openPublicMobileInstallModal();
+    });
+    document.querySelectorAll('[data-lp-filter]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.lpFilter || 'all';
+        document.querySelectorAll('[data-lp-filter]').forEach((x) => x.classList.toggle('active', x === btn));
+        document.querySelectorAll('#lpModulesGrid .lp-mod-card').forEach((card) => {
+          const show = cat === 'all' || card.dataset.lpCat === cat;
+          card.classList.toggle('hidden', !show);
+        });
+      };
+    });
+    if ($('btnBackToLanding')) $('btnBackToLanding').onclick = () => showLandingScreen();
+    if ($('btnOpenPersonalRegisterLogin')) $('btnOpenPersonalRegisterLogin').onclick = () => openPersonalRegisterModal();
+
+    // Landing Page & Login Navigation
+    document.querySelectorAll('[data-lp-action="login"]').forEach((b) => {
+      b.onclick = () => showLoginScreen();
+    });
+    document.querySelectorAll('[data-lp-action="register-personal"]').forEach((b) => {
+      b.onclick = () => openPersonalRegisterModal();
+    });
+    document.querySelectorAll('[data-lp-filter]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.lpFilter || 'all';
+        document.querySelectorAll('[data-lp-filter]').forEach((x) => x.classList.toggle('active', x === btn));
+        document.querySelectorAll('#lpModulesGrid .lp-mod-card').forEach((card) => {
+          const show = cat === 'all' || card.dataset.lpCat === cat;
+          card.classList.toggle('hidden', !show);
+        });
+      };
+    });
+    if ($('btnBackToLanding')) $('btnBackToLanding').onclick = () => showLandingScreen();
+    if ($('btnOpenPersonalRegisterLogin')) $('btnOpenPersonalRegisterLogin').onclick = () => openPersonalRegisterModal();
+
     // Login
     $('toggleLoginPass').onclick = () => {
       const inp = $('loginPassword');
@@ -5828,6 +6240,12 @@
       };
     }
     $('btnUpload').onclick = () => openUploadModal();
+    if ($('btnSendFolderCmd')) {
+      $('btnSendFolderCmd').onclick = () => {
+        openUploadModal();
+        setTimeout(() => $('folderUploadInput')?.click(), 120);
+      };
+    }
     const onInputPicked = async (e) => {
       const inputEl = e.target;
       const picked = Array.from(inputEl.files || []);

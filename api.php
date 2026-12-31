@@ -261,6 +261,188 @@ if ($route === 'login' && $method === 'POST') {
     ]);
 }
 
+if ($route === 'register_personal' && $method === 'POST') {
+    $ip = get_client_ip();
+    $rl = check_rate_limit('register_personal_ip', $ip, 5, 3600);
+    if (!$rl['allowed']) {
+        header('Retry-After: ' . max(1, (int)($rl['retry_after'] ?? 60)));
+        json_out(['ok' => false, 'error' => 'Limite de cadastros atingido neste endereco IP. Tente novamente mais tarde.'], 429);
+    }
+
+    $body = get_json_body();
+    $name = trim((string)($body['name'] ?? ''));
+    $email = trim((string)($body['email'] ?? ''));
+    $phone = trim((string)($body['phone'] ?? ''));
+    $folderName = trim((string)($body['folder_name'] ?? ''));
+    $accPass = (string)($body['account_password'] ?? '');
+    $accConfirm = (string)($body['account_password_confirm'] ?? '');
+    $sameFolderPass = !empty($body['same_folder_password']);
+    $folderPass = $sameFolderPass ? $accPass : (string)($body['folder_password'] ?? '');
+    $folderConfirm = $sameFolderPass ? $accPass : (string)($body['folder_password_confirm'] ?? '');
+
+    if (strlen($name) < 2 || strlen($name) > 60) {
+        json_out(['ok' => false, 'error' => 'Informe seu nome completo (2 a 60 caracteres).'], 400);
+    }
+    if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        json_out(['ok' => false, 'error' => 'Informe um e-mail valido obrigatorio (usado para login e recuperacao da senha da pasta).'], 400);
+    }
+    if (!$folderName || !preg_match('/^[a-zA-Z0-9_\-\s]{2,40}$/', $folderName)) {
+        json_out(['ok' => false, 'error' => 'Nome da pasta particular invalido. Use letras, numeros, espacos, - ou _ (2 a 40 caracteres).'], 400);
+    }
+    if (slx_is_reserved_private_share_name($folderName)) {
+        json_out(['ok' => false, 'error' => 'Este nome de pasta e reservado pelo sistema. Escolha outro nome.'], 400);
+    }
+    if (slx_find_private_folder_by_share($folderName) !== null) {
+        json_out(['ok' => false, 'error' => 'Ja existe uma pasta com este nome no servidor. Escolha outro nome.'], 409);
+    }
+    if (strlen($accPass) < 8) {
+        json_out(['ok' => false, 'error' => 'A senha de acesso da conta deve ter no minimo 8 caracteres.'], 400);
+    }
+    if ($accConfirm !== $accPass) {
+        json_out(['ok' => false, 'error' => 'A confirmacao da senha de acesso nao confere.'], 400);
+    }
+    if (strlen($folderPass) < 6) {
+        json_out(['ok' => false, 'error' => 'A senha da pasta particular deve ter no minimo 6 caracteres.'], 400);
+    }
+    if ($folderConfirm !== $folderPass) {
+        json_out(['ok' => false, 'error' => 'A confirmacao da senha da pasta particular nao confere.'], 400);
+    }
+    if (empty($body['terms_accepted'])) {
+        json_out(['ok' => false, 'error' => 'Voce precisa ler e aceitar o Termo de Uso da Pasta Particular para continuar.'], 400);
+    }
+    $termsAcceptedAt = date('c');
+    $termsVersion = 'v1.0-2026';
+
+    $users = init_users_if_empty();
+    $existingNas = [];
+    foreach ($users as $u) {
+        if (strcasecmp((string)($u['email'] ?? ''), $email) === 0 || strcasecmp((string)($u['username'] ?? ''), $email) === 0) {
+            json_out(['ok' => false, 'error' => 'Ja existe uma conta cadastrada com este e-mail. Use a opcao Entrar.'], 409);
+        }
+        if (!empty($u['nas_username'])) {
+            $existingNas[strtolower((string)$u['nas_username'])] = true;
+        }
+    }
+
+    $nasUser = derive_qnap_username('', $email, $name, false);
+    if ($nasUser === '') {
+        $nasUser = 'p_' . bin2hex(random_bytes(4));
+    }
+    if (isset($existingNas[strtolower($nasUser)])) {
+        $nasUser = substr($nasUser, 0, 22) . '_' . bin2hex(random_bytes(2));
+    }
+
+    // 1. Criar usuario QNAP isolado (sem acesso a shares da empresa)
+    $uRes = call_qnap_bridge('create_qnap_user', [
+        'username' => $nasUser,
+        'password' => $accPass,
+        'is_admin' => false
+    ], 20);
+    if (empty($uRes['ok'])) {
+        json_out(['ok' => false, 'error' => $uRes['error'] ?? 'Falha ao provisionar conta particular no servidor.'], 502);
+    }
+
+    // 2. Criar compartilhamento privado exclusivo na raiz do QNAP
+    $shRes = call_qnap_bridge('create_private_share', [
+        'name' => $folderName,
+        'nas_username' => $nasUser,
+        'comment' => 'Pasta Particular - ' . $name
+    ], 25);
+    if (empty($shRes['ok'])) {
+        call_qnap_bridge('delete_qnap_user', ['username' => $nasUser], 15);
+        json_out(['ok' => false, 'error' => $shRes['error'] ?? 'Falha ao criar sua pasta particular no servidor.'], 400);
+    }
+
+    record_rate_limit_hit('register_personal_ip', $ip, 3600);
+
+    $newUser = [
+        'id' => 'usr_' . bin2hex(random_bytes(6)),
+        'name' => $name,
+        'email' => $email,
+        'username' => $email,
+        'phone' => $phone,
+        'notify_email' => $email,
+        'password_hash' => hash_password_portable($accPass),
+        'password_enc' => encrypt_password_reversible($accPass),
+        'role' => 'user',
+        'account_type' => 'personal',
+        'active' => true,
+        'allowed_shares' => [],
+        'path_access' => [],
+        'permissions' => [
+            'read' => true,
+            'write' => true,
+            'delete' => true,
+            'manage_users' => false,
+            'manage_shares' => false,
+            'manage_qnap' => false
+        ],
+        'nas_username' => $nasUser,
+        'dav_key' => 'slxdav_' . bin2hex(random_bytes(12)),
+        'terms_accepted' => true,
+        'terms_version' => $termsVersion,
+        'terms_accepted_at' => $termsAcceptedAt,
+        'terms_accepted_ip' => $ip,
+        'created_at' => $termsAcceptedAt
+    ];
+    $users[] = $newUser;
+    write_json_file(USERS_FILE, $users);
+
+    $pf = [
+        'id' => 'pf_' . bin2hex(random_bytes(8)),
+        'owner_user_id' => $newUser['id'],
+        'owner_name' => $name,
+        'nas_username' => $nasUser,
+        'share_name' => $folderName,
+        'email' => $email,
+        'password_hash' => hash_password_portable($folderPass),
+        'temp_password_hash' => '',
+        'temp_expires_at' => 0,
+        'temp_change_token' => '',
+        'temp_change_expires_at' => 0,
+        'terms_accepted' => true,
+        'terms_version' => $termsVersion,
+        'terms_accepted_at' => $termsAcceptedAt,
+        'terms_accepted_ip' => $ip,
+        'created_at' => $termsAcceptedAt,
+        'updated_at' => $termsAcceptedAt
+    ];
+    $allPf = slx_get_private_folders();
+    $allPf[] = $pf;
+    slx_save_private_folders($allPf);
+
+    $token = 'slx_' . bin2hex(random_bytes(24));
+    $sessions = read_json_file(SESSIONS_FILE, []);
+    $now = time();
+    foreach ($sessions as $k => $s) {
+        if (($s['expires_at'] ?? 0) < $now) unset($sessions[$k]);
+    }
+    $sessions[$token] = [
+        'user_id' => $newUser['id'],
+        'created_at' => $now,
+        'expires_at' => $now + (86400 * 7),
+        'unlocked_vaults' => [$pf['id'] => $now]
+    ];
+    write_json_file(SESSIONS_FILE, $sessions);
+    @setcookie('servlynx_token', $token, [
+        'expires' => $now + (86400 * 7),
+        'path' => '/',
+        'secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off'),
+        'httponly' => true,
+        'samesite' => 'Lax'
+    ]);
+    invalidate_dir_cache('/');
+
+    json_out([
+        'ok' => true,
+        'token' => $token,
+        'user' => sanitize_user_public($newUser),
+        'folder' => slx_format_private_folder_public($pf, $token, $newUser),
+        'bridge_online' => is_bridge_online(),
+        'message' => 'Conta e Pasta Particular criadas com sucesso! Voce ja esta conectado.'
+    ]);
+}
+
 if ($route === 'logout') {
     $token = get_request_token();
     if ($token) {
@@ -852,6 +1034,12 @@ if ($route === 'private_folder_create' && $method === 'POST') {
     if ($confirm !== $password) {
         json_out(['ok' => false, 'error' => 'A confirmacao da senha nao confere.'], 400);
     }
+    if (empty($body['terms_accepted'])) {
+        json_out(['ok' => false, 'error' => 'Voce precisa ler e aceitar o Termo de Uso da Pasta Particular para continuar.'], 400);
+    }
+    $termsAcceptedAt = date('c');
+    $termsVersion = 'v1.0-2026';
+    $termsAcceptedIp = get_client_ip();
 
     $nasUser = trim((string)($currentUser['nas_username'] ?? ''));
     if ($nasUser === '') {
@@ -882,8 +1070,12 @@ if ($route === 'private_folder_create' && $method === 'POST') {
         'temp_expires_at' => 0,
         'temp_change_token' => '',
         'temp_change_expires_at' => 0,
-        'created_at' => date('c'),
-        'updated_at' => date('c')
+        'terms_accepted' => true,
+        'terms_version' => $termsVersion,
+        'terms_accepted_at' => $termsAcceptedAt,
+        'terms_accepted_ip' => $termsAcceptedIp,
+        'created_at' => $termsAcceptedAt,
+        'updated_at' => $termsAcceptedAt
     ];
     $allPf = slx_get_private_folders();
     $allPf[] = $pf;

@@ -333,6 +333,7 @@ function sanitize_user_public($u, $includePlainPassword = false) {
     $plain = decrypt_password_reversible($u['password_enc'] ?? '');
     $hasDavKey = !empty($u['dav_key']);
     unset($u['password_hash'], $u['password_enc'], $u['dav_key']);
+    $u['account_type'] = $u['account_type'] ?? 'corporate';
     $u['has_saved_password'] = ($plain !== '');
     $u['has_dav_key'] = $hasDavKey;
     if ($includePlainPassword) {
@@ -504,6 +505,9 @@ function has_allowed_descendant($user, $path) {
     if ($norm === '/') {
         $allowed = $user['allowed_shares'] ?? [];
         if (!empty($allowed) && (!empty($user['permissions']['read']) || !empty($user['permissions']['write']))) {
+            return true;
+        }
+        if (slx_get_user_private_folder($user['id'] ?? '') !== null) {
             return true;
         }
     }

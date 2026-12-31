@@ -3,34 +3,379 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0067c0" />
+  <meta name="theme-color" content="#047857" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="ServLynx Drive" />
-  <title>ServLynx Explorer — QNAP NAS &amp; Disco em Rede</title>
+  <meta name="apple-mobile-web-app-title" content="ServLynx" />
+  <title>ServLynx — Servidor de Arquivos &amp; Nuvem Privada | Lynx EMS</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="icon" href="icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="icon-192.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Segoe+UI:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=1.0.22" />
+  <link rel="icon" href="lynx-mark.png" type="image/png" />
+  <link rel="apple-touch-icon" href="lynx-mark.png" />
+  <link rel="stylesheet" href="styles.css?v=1.0.23" />
+  <link rel="stylesheet" href="landing.css?v=1.0.23" />
 </head>
 <body>
+  <!-- ==================== LANDING PAGE OFICIAL SERVLYNX (PADRÃO LYNX EMS) ==================== -->
+  <div id="landingScreen" class="lp-root hidden">
+    <header class="lp-nav">
+      <div class="lp-nav-inner">
+        <a href="#topo" class="lp-brand">
+          <span class="lp-brand-word">ServLynx</span>
+          <span class="lp-brand-pill">NUVEM &amp; NAS</span>
+          <span class="lp-brand-sep"></span>
+          <img src="lynx-logo-forest.svg" alt="Lynx EMS" class="lp-lynx-logo" />
+        </a>
+        <nav class="lp-nav-links">
+          <a href="#o-que-faz">O que Faz</a>
+          <a href="#como-funciona">Como Funciona</a>
+          <a href="#recursos" class="lp-link-highlight">SolidWorks &amp; Drive Y:</a>
+          <a href="#recursos">Pasta Particular</a>
+          <a href="#seguranca">Segurança</a>
+        </nav>
+        <div class="lp-nav-actions">
+          <button type="button" class="lp-btn lp-btn-sm lp-btn-mint lp-hide-xs" data-lp-action="register-personal">🔒 Criar Pasta Particular</button>
+          <button type="button" class="lp-btn lp-btn-sm lp-btn-primary" data-lp-action="login">Acessar Sistema →</button>
+        </div>
+      </div>
+    </header>
+
+    <section id="topo" class="lp-hero">
+      <div class="lp-container">
+        <div class="lp-hero-top">
+          <div class="lp-eyebrow">
+            <span>SERVIDOR DE ARQUIVOS CORPORATIVO &amp; NUVEM PRIVADA • LYNX EMS</span>
+          </div>
+          <span class="lp-live-bar">
+            <span id="lpBridgeDot" class="lp-status-dot"></span>
+            <span id="lpBridgeText">Verificando QNAP...</span>
+          </span>
+          <h1>Seu servidor de arquivos rápido, seguro e acessível no PC e no celular.</h1>
+          <p class="lp-hero-sub">
+            O <strong>ServLynx</strong> — desenvolvido pela <strong>Lynx EMS</strong> — transforma o servidor <strong>QNAP NAS</strong> em uma nuvem privada de alta velocidade: com <strong>Drive Y: nativo para SolidWorks, AutoCAD e Office</strong>, envio fácil de <strong>pastas inteiras</strong>, <strong>sincronização bidirecional PC ↔ Celular</strong>, <strong>backup semanal incremental</strong> e <strong>Pasta Particular com senha</strong> isolada para uso pessoal.
+          </p>
+          <div class="lp-cta-row">
+            <button type="button" class="lp-btn lp-btn-lg lp-btn-primary" data-lp-action="login">Acessar Sistema →</button>
+            <button type="button" class="lp-btn lp-btn-lg lp-btn-dark" data-lp-action="register-personal">🔒 Criar Minha Pasta Particular</button>
+            <button type="button" class="lp-btn lp-btn-lg lp-btn-mint" data-lp-action="install-mobile">📲 Instalar no Celular</button>
+            <a href="#como-funciona" class="lp-btn lp-btn-lg lp-btn-outline">Como Funciona ↓</a>
+          </div>
+        </div>
+
+        <div id="o-que-faz" class="lp-bento-grid">
+          <div class="lp-bento-card lp-bento-light">
+            <div class="lp-bento-head">
+              <div class="lp-bento-head-left">
+                <div class="lp-ico-chip">🏢</div>
+                <div>
+                  <div class="lp-micro-label">EMPRESA &amp; ENGENHARIA</div>
+                  <h2>Acesso Corporativo (via Admin)</h2>
+                </div>
+              </div>
+              <span class="lp-mini-tag">Servidor Eco</span>
+            </div>
+            <div class="lp-bento-subgrid">
+              <div class="lp-bento-sub">
+                <h3>Drive Y: Nativo (SMB3 + Tailscale)</h3>
+                <p>Abra montagens SolidWorks (<code>.SLDASM</code> / <code>.SLDDRW</code>), AutoCAD e Office sem baixar cópias nem perder referências.</p>
+              </div>
+              <div class="lp-bento-sub">
+                <h3>Permissões por Pasta e Subpasta</h3>
+                <p>O administrador define exatamente quem lê, edita ou visualiza cada subdiretório com isolamento real no QNAP.</p>
+              </div>
+              <div class="lp-bento-sub">
+                <h3>Pastas Inteiras &amp; Sincronia</h3>
+                <p>Arraste pastas inteiras pelo navegador ou sincronize PC e celular mantendo sempre o arquivo mais recente.</p>
+              </div>
+              <div class="lp-bento-sub">
+                <h3>Backup Semanal Incremental</h3>
+                <p>Cópia automática todo domingo com histórico protegido contra exclusões ou alterações acidentais.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="lp-bento-card lp-bento-dark">
+            <div class="lp-bento-head">
+              <div class="lp-bento-head-left">
+                <div class="lp-ico-chip lp-ico-chip-dark">🔒</div>
+                <div>
+                  <div class="lp-micro-label">USO PESSOAL ISOLADO</div>
+                  <h2>Pasta Particular em 1 Minuto</h2>
+                </div>
+              </div>
+              <span class="lp-mini-tag">Auto-Cadastro</span>
+            </div>
+            <div class="lp-bento-subgrid">
+              <div class="lp-bento-sub">
+                <h3>Cadastro Direto pelo Site</h3>
+                <p>Crie sua conta particular agora mesmo — sem depender de aprovação — com acesso exclusivo aos seus arquivos.</p>
+              </div>
+              <div class="lp-bento-sub">
+                <h3>100% Privada com Senha</h3>
+                <p>Pasta dedicada na raiz do QNAP que somente você vê e abre, com subpastas ilimitadas dentro dela.</p>
+              </div>
+              <div class="lp-bento-sub">
+                <h3>Celular, PC &amp; WhatsApp</h3>
+                <p>Instale como App no Android/iPhone, sincronize pastas do WhatsApp/Câmera (Syncthing-Fork) ou use no Windows.</p>
+              </div>
+              <div class="lp-bento-sub">
+                <h3>Recuperação por E-mail</h3>
+                <p>Esqueceu a senha da pasta? Receba uma senha temporária no seu e-mail e defina a nova sem sair da conta.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="como-funciona" class="lp-section lp-section-white">
+      <div class="lp-container">
+        <div class="lp-section-head">
+          <div class="lp-eyebrow">COMO FUNCIONA NA PRÁTICA</div>
+          <h2>Dois caminhos simples, totalmente isolados entre si</h2>
+          <p>Cada tipo de acesso tem a segurança exata para o que precisa — seja para a equipe de engenharia ou para seus arquivos pessoais.</p>
+        </div>
+
+        <div class="lp-tracks-grid">
+          <div class="lp-track-card">
+            <div class="lp-track-title">
+              <h3>🏢 Acesso Corporativo</h3>
+              <span class="lp-mini-tag">Criado pelo Admin</span>
+            </div>
+            <div class="lp-step-list">
+              <div class="lp-step-item">
+                <span class="lp-step-num">01</span>
+                <div><strong>Administrador libera o usuário</strong><span>Define login, senha e exatamente quais pastas/subpastas do Servidor Eco podem ser acessadas.</span></div>
+              </div>
+              <div class="lp-step-item">
+                <span class="lp-step-num">02</span>
+                <div><strong>Usuário entra no ServLynx</strong><span>Acessa pelo navegador no computador ou celular com o usuário e senha fornecidos.</span></div>
+              </div>
+              <div class="lp-step-item">
+                <span class="lp-step-num">03</span>
+                <div><strong>Instala o Drive Y: ou App (1 clique)</strong><span>O instalador configura o Tailscale + SMB3 no Windows ou o App/Syncthing no celular.</span></div>
+              </div>
+              <div class="lp-step-item">
+                <span class="lp-step-num">04</span>
+                <div><strong>Trabalha direto no servidor</strong><span>SolidWorks, AutoCAD, Office e PDFs abrem e salvam direto no QNAP mantendo referências intactas.</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="lp-track-card personal">
+            <div class="lp-track-title">
+              <h3>🔒 Pasta Particular (Uso Pessoal)</h3>
+              <span class="lp-eyebrow">Auto-Cadastro Livre</span>
+            </div>
+            <div class="lp-step-list">
+              <div class="lp-step-item">
+                <span class="lp-step-num">01</span>
+                <div><strong>Cadastre-se em menos de 1 minuto</strong><span>Informe nome, e-mail válido, nome da sua pasta e crie sua senha. Zero acesso às pastas da empresa.</span></div>
+              </div>
+              <div class="lp-step-item">
+                <span class="lp-step-num">02</span>
+                <div><strong>Sua pasta nasce trancada na raiz</strong><span>Compartilhamento exclusivo criado automaticamente no QNAP (ninguém mais vê ou abre).</span></div>
+              </div>
+              <div class="lp-step-item">
+                <span class="lp-step-num">03</span>
+                <div><strong>Instale no PC ou Celular sozinho</strong><span>Use o instalador WebDAV no PC, App PWA na tela inicial ou Syncthing-Fork para pastas do WhatsApp/Câmera.</span></div>
+              </div>
+              <div class="lp-step-item">
+                <span class="lp-step-num">04</span>
+                <div><strong>Envie arquivos e pastas inteiras</strong><span>Organize fotos, vídeos e documentos em subpastas livres. Se esquecer a senha, redefina pelo seu e-mail.</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="recursos" class="lp-section lp-section-slate">
+      <div class="lp-container">
+        <div class="lp-section-head">
+          <div class="lp-eyebrow">ECOSSISTEMA COMPLETO SERVLYNX</div>
+          <h2>Todos os recursos do servidor trabalhando no mesmo lugar</h2>
+          <p>Filtre por categoria e veja tudo o que o ServLynx já entrega pronto no computador e no celular.</p>
+        </div>
+
+        <div class="lp-filter-bar">
+          <button type="button" class="lp-filter-btn active" data-lp-filter="all">Visão Completa</button>
+          <button type="button" class="lp-filter-btn" data-lp-filter="cad">Drive Y: &amp; CAD</button>
+          <button type="button" class="lp-filter-btn" data-lp-filter="private">Pasta Particular</button>
+          <button type="button" class="lp-filter-btn" data-lp-filter="mobile">PC &amp; Celular</button>
+          <button type="button" class="lp-filter-btn" data-lp-filter="security">Segurança &amp; Backup</button>
+        </div>
+
+        <div class="lp-modules-panel">
+          <div class="lp-modules-grid" id="lpModulesGrid">
+            <article class="lp-mod-card" data-lp-cat="cad">
+              <div class="lp-mod-top"><span class="lp-mod-ico">💿</span><span class="lp-mod-tag">Drive Y:</span></div>
+              <h3>Drive de Rede Nativo (SMB3)</h3>
+              <p>Mapeia <code>Y:</code> em alta velocidade via Tailscale ou rede local, aparecendo em Abrir/Salvar de qualquer programa do Windows.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="cad">
+              <div class="lp-mod-top"><span class="lp-mod-ico">⚙️</span><span class="lp-mod-tag">SolidWorks</span></div>
+              <h3>Multi-Referência Sem Perder Links</h3>
+              <p>Mesma letra de drive em toda a equipe preserva referências de <code>.SLDASM</code>, <code>.SLDDRW</code> e <code>.SLDPRT</code> com pré-carregamento rápido.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="mobile">
+              <div class="lp-mod-top"><span class="lp-mod-ico">📂</span><span class="lp-mod-tag">Transferência</span></div>
+              <h3>Envio de Pastas Inteiras</h3>
+              <p>Arraste uma pasta cheia de subpastas direto do computador ou use o botão Pasta Inteira para enviar toda a árvore de uma vez.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="mobile">
+              <div class="lp-mod-top"><span class="lp-mod-ico">💬</span><span class="lp-mod-tag">Android</span></div>
+              <h3>Cópia de WhatsApp &amp; Câmera</h3>
+              <p>Com o Syncthing-Fork no Android, sincronize automaticamente <code>WhatsApp/Media</code> e <code>DCIM/Camera</code> direto para sua pasta no QNAP.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="mobile">
+              <div class="lp-mod-top"><span class="lp-mod-ico">📲</span><span class="lp-mod-tag">PWA + Sync</span></div>
+              <h3>App no Celular &amp; Sincronia</h3>
+              <p>Instale o ServLynx na tela inicial (Android/iPhone) e mantenha pastas sempre atualizadas entre PC, celular e QNAP.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="private">
+              <div class="lp-mod-top"><span class="lp-mod-ico">🔒</span><span class="lp-mod-tag">Privacidade</span></div>
+              <h3>Pasta Particular com Senha</h3>
+              <p>Cada usuário tem sua própria pasta trancada na raiz do QNAP (1 pasta + subpastas livres), invisível para todos os demais.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="private">
+              <div class="lp-mod-top"><span class="lp-mod-ico">🔑</span><span class="lp-mod-tag">Recuperação</span></div>
+              <h3>Senha Temporária por E-mail</h3>
+              <p>Ao esquecer a senha da pasta particular, receba uma senha temporária e redefina a nova sem precisar sair da sessão.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="cad">
+              <div class="lp-mod-top"><span class="lp-mod-ico">📦</span><span class="lp-mod-tag">Servidor</span></div>
+              <h3>Compactar &amp; Descompactar Online</h3>
+              <p>Crie ou extraia <code>.zip</code>, <code>.rar</code>, <code>.7z</code> e <code>.tar.gz</code> diretamente dentro do QNAP, sem baixar arquivos pesados.</p>
+            </article>
+            <article class="lp-mod-card" data-lp-cat="security">
+              <div class="lp-mod-top"><span class="lp-mod-ico">🛡️</span><span class="lp-mod-tag">Backup</span></div>
+              <h3>Backup Incremental Automático</h3>
+              <p>Rotina semanal todo domingo via <code>rsync --link-dest</code> preservando histórico em modo somente leitura sem apagar arquivos.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="seguranca" class="lp-section lp-section-white">
+      <div class="lp-container">
+        <div class="lp-section-head">
+          <div class="lp-eyebrow">ARQUITETURA &amp; BLINDAGEM DE DADOS</div>
+          <h2>Controle real no servidor, não apenas na tela</h2>
+          <p>Desenvolvido pela Lynx EMS com camadas reais de proteção no gateway web e no sistema de arquivos do QNAP.</p>
+        </div>
+
+        <div class="lp-pillars-grid">
+          <div class="lp-pillar-card">
+            <span class="lp-pillar-num">01</span>
+            <h3>Isolamento em Nível de Pasta e Subpasta</h3>
+            <p>ACLs POSIX (<code>setfacl</code>) e regras nativas do Samba garantem que cada usuário — corporativo ou particular — só leia e grave no que foi autorizado.</p>
+          </div>
+          <div class="lp-pillar-card">
+            <span class="lp-pillar-num">02</span>
+            <h3>Conexão Criptografada Ponta a Ponta</h3>
+            <p>Portal protegido por HTTPS/HSTS com CSP estrita e tráfego do Drive <code>Y:</code> encapsulado via túnel privado Tailscale (WireGuard) sem expor portas do roteador.</p>
+          </div>
+          <div class="lp-pillar-card">
+            <span class="lp-pillar-num">03</span>
+            <h3>Senhas Protegidas &amp; Proteção Anti-Abuso</h3>
+            <p>Hashes modernos, chaves WebDAV exclusivas, cookies <code>HttpOnly/Secure</code>, rate-limit contra força bruta e revogação instantânea de sessões ao trocar a senha.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="lp-section lp-section-slate">
+      <div class="lp-container">
+        <div class="lp-split-cta">
+          <div class="lp-split-left">
+            <div>
+              <div class="lp-eyebrow">USO PESSOAL • AUTO-CADASTRO</div>
+              <h2>Crie sua Pasta Particular agora</h2>
+              <p>Tenha seu próprio espaço privado no servidor QNAP em menos de 1 minuto, sem depender de ninguém para instalar no PC ou no celular.</p>
+              <ul class="lp-check-list">
+                <li>100% isolada das pastas da empresa</li>
+                <li>Acesso por senha com subpastas ilimitadas</li>
+                <li>Recuperação fácil via senha temporária no e-mail</li>
+                <li>Instalação automática no PC (WebDAV) e Celular (PWA / Syncthing)</li>
+              </ul>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <button type="button" class="lp-btn lp-btn-lg lp-btn-primary lp-btn-full" data-lp-action="register-personal">🔒 Criar Minha Pasta Particular →</button>
+              <button type="button" class="lp-btn lp-btn-sm lp-btn-mint lp-btn-full" data-lp-action="install-mobile">📲 Baixar / Instalar no Celular (sem login)</button>
+            </div>
+          </div>
+          <div class="lp-split-right">
+            <div>
+              <div class="lp-eyebrow lp-eyebrow-dark">ACESSO CORPORATIVO &amp; SUPORTE</div>
+              <h2>Equipe da Empresa &amp; Lynx EMS</h2>
+              <p>Já possui usuário e senha liberados pelo Administrador? Entre direto para acessar as pastas corporativas, Drive <code>Y:</code> e ferramentas de engenharia.</p>
+              <button type="button" class="lp-btn lp-btn-lg lp-btn-outline lp-btn-full" style="margin-bottom:18px" data-lp-action="login">Entrar com Usuário e Senha →</button>
+              <a href="https://wa.me/5531995574906" target="_blank" rel="noopener" class="lp-contact-tile">
+                <div>
+                  <small>WhatsApp Direto — Lynx EMS</small>
+                  <strong>(31) 99557-4906</strong>
+                </div>
+                <span>→</span>
+              </a>
+              <a href="mailto:suporte@lynxems.com.br" class="lp-contact-tile">
+                <div>
+                  <small>E-mail de Suporte</small>
+                  <strong>suporte@lynxems.com.br</strong>
+                </div>
+                <span>↗</span>
+              </a>
+            </div>
+            <div style="font-size:11.5px;color:#94a3b8;margin-top:8px">Atendimento direto pela equipe técnica da Lynx EMS.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="lp-footer">
+      <div class="lp-container">
+        <div class="lp-footer-top">
+          <div class="lp-footer-brand">
+            <img src="lynx-logo-forest.svg" alt="Lynx EMS" class="lp-lynx-logo" />
+            <div>
+              <strong>ServLynx — Lynx EMS Sistemas</strong>
+              <span>Servidor de Arquivos, Drive Y: &amp; Nuvem Privada • (31) 99557-4906</span>
+            </div>
+          </div>
+          <div class="lp-nav-actions">
+            <button type="button" class="lp-btn lp-btn-sm lp-btn-mint" data-lp-action="install-mobile">📲 Celular</button>
+            <button type="button" class="lp-btn lp-btn-sm lp-btn-dark" data-lp-action="register-personal">🔒 Pasta Particular</button>
+            <a href="#recursos" class="lp-btn lp-btn-sm lp-btn-outline">Ver Recursos</a>
+            <button type="button" class="lp-btn lp-btn-sm lp-btn-primary" data-lp-action="login">Acessar Sistema</button>
+          </div>
+        </div>
+        <div class="lp-footer-bottom">
+          <span>© 2026 ServLynx — Desenvolvido por Lynx EMS Sistemas</span>
+          <div class="lp-footer-links">
+            <a href="#o-que-faz">O que Faz</a>
+            <a href="#como-funciona">Como Funciona</a>
+            <a href="#recursos">Recursos</a>
+            <a href="#seguranca">Segurança</a>
+            <button type="button" data-lp-action="login">Login</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
   <!-- ==================== TELA DE LOGIN ==================== -->
-  <div id="loginScreen" class="login-screen">
+  <div id="loginScreen" class="login-screen hidden">
     <div class="login-backdrop"></div>
     <div class="login-card">
+      <button type="button" id="btnBackToLanding" class="login-back-link">← Voltar para a apresentação ServLynx</button>
       <div class="login-brand">
         <div class="login-logo">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.4.58l1.2 1.24a2 2 0 0 0 1.4.58H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="#FCD34D" stroke="#D97706"/>
-          </svg>
+          <img src="lynx-mark.png" alt="Lynx EMS" class="login-brand-mark" />
         </div>
         <div>
-          <h1>ServLynx Explorer</h1>
-          <p>Acesso Remoto &amp; Disco QNAP TS-231P</p>
+          <h1>ServLynx — Lynx EMS</h1>
+          <p>Acesso Remoto, Drive Y: &amp; Nuvem Privada QNAP</p>
         </div>
       </div>
 
@@ -57,6 +402,11 @@
         </div>
       </form>
 
+      <div class="login-personal-box">
+        <p><strong>Acesso à empresa</strong> é criado pelo Administrador.<br>Quer apenas sua <strong>Pasta Particular</strong> com senha?</p>
+        <button type="button" id="btnOpenPersonalRegisterLogin" class="btn-primary btn-full">🔒 Criar Minha Pasta Particular</button>
+      </div>
+
       <div class="login-footer">
         <span id="loginBridgeStatus" class="status-pill checking">
           <span class="dot"></span> Verificando conexão com o QNAP...
@@ -73,7 +423,7 @@
       <div class="titlebar-left">
         <button id="btnMobileMenu" class="icon-btn mobile-only" title="Menu Lateral">☰</button>
         <div class="app-badge">
-          <svg viewBox="0 0 24 24" class="win-folder-svg"><path d="M2 6.5A2.5 2.5 0 0 1 4.5 4h4.38a2 2 0 0 1 1.41.59l1.12 1.12a2 2 0 0 0 1.41.59H19.5A2.5 2.5 0 0 1 22 8.8v8.7a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 17.5v-11z" fill="#FBBF24"/><path d="M2 9.5h20v8a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 17.5v-8z" fill="#FDE68A"/></svg>
+          <img src="lynx-mark.png" alt="Lynx EMS" class="app-brand-mark" />
           <span class="app-title-text">ServLynx</span>
         </div>
         <div id="tabsContainer" class="win-tabs"></div>
@@ -83,7 +433,7 @@
         <button id="btnTopAdminPanel" class="btn-admin-panel admin-only hidden" type="button" title="Abrir Painel Administrativo (Usuários, Pastas e Acessos QNAP)">
           <span>🛡️</span><span class="btn-connect-lbl">Painel Admin</span>
         </button>
-        <button id="btnConnectQnap" class="btn-connect-qnap" type="button" title="Conectar ao QNAP NAS e sincronizar pastas">
+        <button id="btnConnectQnap" class="btn-connect-qnap corp-only" type="button" title="Conectar ao QNAP NAS e sincronizar pastas">
           <span>🔌</span><span class="btn-connect-lbl">Conectar ao QNAP</span>
         </button>
         <button id="btnOpenDriveModal" class="btn-ghost-sm" type="button" title="Instalar no PC (Windows) ou no Celular (Android / iPhone)">
@@ -147,7 +497,8 @@
       <div class="cmd-sep"></div>
 
       <div class="cmd-group">
-        <button id="btnUpload" class="cmd-btn cmd-upload-cta" type="button" title="Enviar fotos ou arquivos do celular/PC para uma pasta"><span class="cmd-ico">⬆️</span><span class="cmd-lbl">Enviar Fotos / Arquivos</span></button>
+        <button id="btnUpload" class="cmd-btn cmd-upload-cta" type="button" title="Enviar fotos, arquivos ou pastas do celular/PC para o QNAP"><span class="cmd-ico">⬆️</span><span class="cmd-lbl">Enviar Pasta / Arquivos</span></button>
+        <button id="btnSendFolderCmd" class="cmd-btn" type="button" title="Enviar uma pasta inteira (com todas as subpastas) direto para o QNAP"><span class="cmd-ico">📂</span><span class="cmd-lbl">Enviar Pasta Inteira</span></button>
         <input type="file" id="fileUploadInput" multiple class="hidden" />
         <input type="file" id="photoUploadInput" accept="image/*,video/*,audio/*" multiple class="hidden" />
         <input type="file" id="cameraUploadInput" accept="image/*" capture="environment" class="hidden" />
@@ -216,7 +567,7 @@
       <aside id="sidebar" class="sidebar">
         <div class="side-section">
           <div class="side-title">Conexão &amp; Disco Rígido</div>
-          <button class="side-item side-item-highlight" id="btnSideConnectQnap" type="button">
+          <button class="side-item side-item-highlight corp-only" id="btnSideConnectQnap" type="button">
             <span class="side-ico">🔌</span><span>Conectar ao QNAP</span>
           </button>
           <button class="side-item" id="btnSideDrive" type="button">
@@ -252,7 +603,7 @@
           </button>
         </div>
 
-        <div class="side-section">
+        <div class="side-section corp-only" id="quickAccessCorpSection">
           <div class="side-title">Acesso Rápido</div>
           <button class="side-item active" data-nav="explorer" data-path="/" type="button">
             <span class="side-ico">🏠</span><span>Início (Disco QNAP)</span>
@@ -320,8 +671,8 @@
               </div>
             </div>
             <div class="drive-hero-actions">
-              <button id="btnHeroConnect" class="btn-primary btn-sm-pill" type="button">🔌 Conectar ao QNAP</button>
-              <button id="btnHeroUpload" class="btn-secondary btn-sm-pill" type="button">⬆️ Enviar Fotos</button>
+              <button id="btnHeroConnect" class="btn-primary btn-sm-pill corp-only" type="button">🔌 Conectar ao QNAP</button>
+              <button id="btnHeroUpload" class="btn-secondary btn-sm-pill" type="button">⬆️ Enviar Pasta / Arquivos</button>
               <button id="btnHeroInstallDrive" class="btn-secondary btn-sm-pill" type="button">📲 Instalar no PC / Celular</button>
               <button id="btnHeroPrivateFolder" class="btn-secondary btn-sm-pill" type="button">🔒 Criar Pasta Privada</button>
               <button id="btnHeroAdminPanel" class="btn-admin-panel btn-sm-pill admin-only hidden" type="button">🛡️ Painel Admin QNAP</button>
@@ -600,6 +951,6 @@
   <!-- ==================== TOASTS ==================== -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="app.js?v=1.0.22"></script>
+  <script src="app.js?v=1.0.23"></script>
 </body>
 </html>
