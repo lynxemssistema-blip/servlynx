@@ -2517,8 +2517,11 @@
         );
       });
 
-      const rawFiles = extracted.rawFiles || [];
-      const rawDirs = extracted.rawDirs || [];
+      const rawFilesAll = extracted.rawFiles || [];
+      const rawDirsAll = extracted.rawDirs || [];
+      const rawFiles = rawFilesAll.filter((f) => !isSystemJunkEntry(f?.name || f?.file?.name, f?.relDir || ''));
+      const rawDirs = rawDirsAll.filter((d) => !isSystemJunkEntry(d, d));
+      const skippedJunk = rawFilesAll.length - rawFiles.length;
 
       if (!rawFiles.length && !rawDirs.length) {
         if ($('txErrorBox')) {
@@ -2564,15 +2567,26 @@
         );
 
         try {
-          const item = rf?.blob ? rf : await prepareUploadEntry(rf.file || rf, relDir);
-          const itemDest = item.relDir ? await ensureRelativePathDirs(destPath, item.relDir, ensuredDirs) : destPath;
-          await uploadSingleFileXhr(item, itemDest, (frac) => {
-            const curLoaded = uploadedBytes + fileSize * frac;
-            const totFrac = totalBytes > 0 ? (curLoaded / totalBytes) : ((i + frac) / Math.max(1, rawFiles.length));
-            const pct = Math.min(99, 20 + totFrac * 79);
-            if ($('txPctLabel')) $('txPctLabel').textContent = Math.round(pct) + '%';
-            if ($('txFillBar')) $('txFillBar').style.width = pct + '%';
-          });
+          const itemDest = relDir ? await ensureRelativePathDirs(destPath, relDir, ensuredDirs) : destPath;
+          await uploadSingleFileWithRetry(
+            rf,
+            itemDest,
+            (frac) => {
+              const curLoaded = uploadedBytes + fileSize * frac;
+              const totFrac = totalBytes > 0 ? (curLoaded / totalBytes) : ((i + frac) / Math.max(1, rawFiles.length));
+              const pct = Math.min(99, 20 + totFrac * 79);
+              if ($('txPctLabel')) $('txPctLabel').textContent = Math.round(pct) + '%';
+              if ($('txFillBar')) $('txFillBar').style.width = pct + '%';
+            },
+            (nextTry, maxTry) => {
+              setStatus(
+                `🔄 Oscilação de rede — tentando novamente (${nextTry}/${maxTry})`,
+                `${fileName} • Aguardando servidor QNAP...`,
+                `Arquivo ${i + 1}/${rawFiles.length}`,
+                null
+              );
+            }
+          );
           okCount++;
         } catch (err) {
           errors.push(`${fileName}: ${err?.message || 'erro ao enviar'}`);
@@ -2610,7 +2624,7 @@
 
       setStatus(
         'Transferência concluída!',
-        `${okCount} arquivo(s) e ${rawDirs.length} pasta(s) copiados para ${destPath}`,
+        `${okCount} arquivo(s) e ${rawDirs.length} pasta(s) copiados para ${destPath}` + (skippedJunk ? ` (${skippedJunk} oculto(s) ignorado(s))` : ''),
         '100%',
         100
       );
@@ -2784,6 +2798,52 @@
   const MAX_MEMORY_BLOB_BYTES = 150 * 1024 * 1024;
   let pendingUploadFiles = [];
   let pendingUploadDirs = [];
+  let pendingSkippedJunkCount = 0;
+  let uploadCancelled = false;
+  let uploadInProgress = false;
+
+  const yieldUi = () => new Promise((r) => setTimeout(r, 0));
+
+  function isSystemJunkEntry(name, relDir = '') {
+    const n = String(name || '').trim();
+    const low = n.toLowerCase();
+    if (!n) return true;
+    if (n.startsWith('.') || n.startsWith('~$')) return true;
+    if (low === 'thumbs.db' || low === 'desktop.ini' || low === '.ds_store' || low === '.nomedia') return true;
+    if (relDir) {
+      const segs = String(relDir).replace(/\\/g, '/').split('/').filter(Boolean);
+      for (const seg of segs) {
+        if (seg.startsWith('.')) return true;
+      }
+    }
+    return false;
+  }
+
+  function isTransientUploadError(msg) {
+    const s = String(msg || '').toLowerCase();
+    return /rede|network|timeout|tempo esgotado|http 50[0234]|http 429|bridge|nao respondeu|curl failed|falha de rede/.test(s);
+  }
+
+  function setUploadStage({ active = true, spinning = false, title = '', detail = '', pct = null, tone = 'ok' } = {}) {
+    const box = $('upStageBox');
+    const sp = $('upStageSpinner');
+    const ttl = $('upStageTitle');
+    const det = $('upStageDetail');
+    const pctEl = $('upProgressPct');
+    const fill = $('upProgressFill');
+    if (!box) return;
+    box.classList.toggle('hidden', !active);
+    box.classList.toggle('warn', tone === 'warn');
+    box.classList.toggle('err', tone === 'err');
+    if (sp) sp.classList.toggle('hidden', !spinning);
+    if (ttl && title !== '') ttl.textContent = title;
+    if (det) det.textContent = detail || '';
+    if (pct !== null) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      if (pctEl) pctEl.textContent = clamped + '%';
+      if (fill) fill.style.width = Math.max(2, clamped) + '%';
+    }
+  }
 
   function normalizeRelDir(rawDir) {
     return String(rawDir || '')
@@ -2968,6 +3028,7 @@
     }
     pendingUploadFiles = initialFiles ? Array.from(initialFiles) : [];
     pendingUploadDirs = initialDirs ? Array.from(new Set(initialDirs.filter(Boolean))) : [];
+    if (!initialFiles) pendingSkippedJunkCount = 0;
     const cp = currentPath();
     const optionsList = buildShareSelectOptions(cp !== '/' && canWriteCurrentDir() ? cp : null);
 
@@ -3038,15 +3099,37 @@
         <div class="upload-queue-list" id="upQueueList"></div>
       </div>
 
-      <div id="upProgressWrap" class="hidden">
-        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600">
-          <span id="upProgressLabel">Enviando...</span>
-          <span id="upProgressPct">0%</span>
+      <label class="perm-check" style="margin-top:10px;display:flex;align-items:center;gap:8px;font-size:12px">
+        <input type="checkbox" id="chkSkipSystemJunk" checked />
+        <span>Ignorar arquivos ocultos/temporários do sistema (ex.: <code>.Android_*</code>, <code>.sys_id.dat</code>, <code>Thumbs.db</code>)</span>
+      </label>
+
+      <div id="upStageBox" class="up-stage-box hidden">
+        <div class="up-stage-head">
+          <div class="up-stage-left">
+            <span id="upStageSpinner" class="up-spinner"></span>
+            <span id="upStageTitle">Preparando...</span>
+          </div>
+          <span id="upProgressPct" class="up-stage-pct">0%</span>
         </div>
-        <div class="progress-track"><div class="progress-fill" id="upProgressFill"></div></div>
+        <div id="upStageDetail" class="up-stage-detail"></div>
+        <div class="progress-track"><div class="progress-fill" id="upProgressFill" style="width:2%"></div></div>
       </div>
+
+      <div id="upErrBox" class="up-err-box hidden"></div>
     `, [
-      { text: 'Cancelar', cls: 'btn-secondary', onClick: closeModal },
+      {
+        text: 'Cancelar',
+        cls: 'btn-secondary',
+        onClick: () => {
+          if (uploadInProgress) {
+            uploadCancelled = true;
+            setUploadStage({ active: true, spinning: true, title: 'Cancelando envio...', detail: 'Aguardando o arquivo atual terminar...', tone: 'warn' });
+          } else {
+            closeModal();
+          }
+        }
+      },
       {
         text: '⬆️ Enviar para o QNAP',
         cls: 'btn-primary',
@@ -3086,8 +3169,48 @@
           .filter(Boolean);
         const fallbackFiles = Array.from(e.dataTransfer?.files || []);
         if (rawEntries.length || fallbackFiles.length) {
-          const { rawFiles, rawDirs } = await extractDropUploadEntries(rawEntries, fallbackFiles);
-          appendPendingUploadFiles(rawFiles, rawDirs);
+          const skipJunk = $('chkSkipSystemJunk') ? !!$('chkSkipSystemJunk').checked : true;
+          let lastTick = 0;
+          setUploadStage({
+            active: true, spinning: true, pct: 5, tone: 'ok',
+            title: '🔍 Lendo pasta e subpastas...',
+            detail: 'Aguarde enquanto os arquivos são analisados...'
+          });
+          const { rawFiles, rawDirs } = await extractDropUploadEntries(rawEntries, fallbackFiles, (scan) => {
+            const now = Date.now();
+            if (now - lastTick > 120) {
+              lastTick = now;
+              setUploadStage({
+                active: true, spinning: true, pct: 8, tone: 'ok',
+                title: `🔍 Lendo pasta (${scan.filesCount} arquivo(s)...)`,
+                detail: `${scan.dirsCount} pasta(s) • ${scan.currentName || ''}`
+              });
+            }
+          });
+          const cleanFiles = [];
+          let skipped = 0;
+          const cleanDirsSet = new Set();
+          for (let i = 0; i < rawFiles.length; i++) {
+            const rf = rawFiles[i];
+            if (skipJunk && isSystemJunkEntry(rf.name, rf.relDir)) {
+              skipped++;
+            } else {
+              cleanFiles.push(rf);
+              if (rf.relDir) addCumulativeDirs(rf.relDir, cleanDirsSet);
+            }
+            if (i % 35 === 34) await yieldUi();
+          }
+          if (!skipJunk) {
+            rawDirs.forEach((d) => cleanDirsSet.add(d));
+          }
+          pendingSkippedJunkCount += skipped;
+          appendPendingUploadFiles(cleanFiles, Array.from(cleanDirsSet).sort((a, b) => a.split('/').length - b.split('/').length));
+          const totBytes = pendingUploadFiles.reduce((acc, f) => acc + Number(f.size || 0), 0);
+          setUploadStage({
+            active: true, spinning: false, pct: 100, tone: 'ok',
+            title: `✅ Pré-processamento concluído: ${pendingUploadFiles.length} arquivo(s)`,
+            detail: `Total: ${formatBytes(totBytes)} em ${pendingUploadDirs.length} pasta(s)` + (pendingSkippedJunkCount ? ` • ${pendingSkippedJunkCount} arquivo(s) oculto(s) do sistema ignorado(s)` : '')
+          });
         }
       });
     }
@@ -3118,8 +3241,11 @@
     wrap.classList.remove('hidden');
     const total = pendingUploadFiles.reduce((acc, f) => acc + (f.size || 0), 0);
     const dirNote = pendingUploadDirs.length ? ` • ${pendingUploadDirs.length} pasta(s)` : '';
-    title.textContent = `${pendingUploadFiles.length} arquivo(s) pronto(s) (${formatBytes(total)}${dirNote}):`;
-    const fileRows = pendingUploadFiles.map((f, idx) => {
+    const skipNote = pendingSkippedJunkCount ? ` • ${pendingSkippedJunkCount} oculto(s) ignorado(s)` : '';
+    title.textContent = `${pendingUploadFiles.length} arquivo(s) pronto(s) (${formatBytes(total)}${dirNote}${skipNote}):`;
+    const MAX_PREVIEW_ROWS = 50;
+    const previewSlice = pendingUploadFiles.slice(0, MAX_PREVIEW_ROWS);
+    const fileRows = previewSlice.map((f, idx) => {
       const display = f.relDir ? `${f.relDir}/${f.name}` : f.name;
       return `
         <div class="upload-q-row">
@@ -3128,13 +3254,16 @@
         </div>
       `;
     }).join('');
-    const dirRows = (!pendingUploadFiles.length ? pendingUploadDirs : []).map((d) => `
+    const moreRow = pendingUploadFiles.length > MAX_PREVIEW_ROWS
+      ? `<div class="up-more-row">+ ${pendingUploadFiles.length - MAX_PREVIEW_ROWS} arquivo(s) adicionais na fila de envio</div>`
+      : '';
+    const dirRows = (!pendingUploadFiles.length ? pendingUploadDirs.slice(0, MAX_PREVIEW_ROWS) : []).map((d) => `
       <div class="upload-q-row">
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📂 ${escapeHtml(d)}</span>
         <span style="color:var(--text-muted);flex-shrink:0">Pasta</span>
       </div>
     `).join('');
-    list.innerHTML = fileRows + dirRows;
+    list.innerHTML = fileRows + moreRow + dirRows;
     list.querySelectorAll('[data-rm-up]').forEach((b) => {
       b.onclick = () => {
         pendingUploadFiles.splice(Number(b.dataset.rmUp), 1);
@@ -3144,7 +3273,7 @@
   }
 
   function uploadSingleFileXhr(item, targetPath, onPct) {
-    const payload = item?.blob || item;
+    const payload = item?.file || item?.blob || item;
     const fileName = item?.name || payload?.name || 'arquivo';
     return new Promise((resolve, reject) => {
       const form = new FormData();
@@ -3152,6 +3281,7 @@
       form.append('files[]', payload, fileName);
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${API_URL}?route=upload`);
+      xhr.timeout = 90000;
       if (state.token) xhr.setRequestHeader('Authorization', `Bearer ${state.token}`);
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && onPct) onPct(ev.loaded / Math.max(1, ev.total));
@@ -3162,15 +3292,36 @@
           if (xhr.status >= 200 && xhr.status < 300 && data.ok) resolve(data);
           else reject(new Error((data.errors && data.errors.join('; ')) || data.error || `Erro HTTP ${xhr.status}`));
         } catch {
-          reject(new Error(`Resposta inválida ao enviar ${fileName}`));
+          reject(new Error(`Resposta inválida (HTTP ${xhr.status}) ao enviar ${fileName}`));
         }
       };
-      xhr.onerror = () => reject(new Error(`Falha de rede/acesso ao enviar ${fileName}`));
+      xhr.onerror = () => reject(new Error(`Falha de rede ao enviar ${fileName}`));
+      xhr.ontimeout = () => reject(new Error(`Tempo esgotado (timeout) ao enviar ${fileName}`));
       xhr.send(form);
     });
   }
 
+  async function uploadSingleFileWithRetry(item, targetPath, onPct, onRetry = null, maxAttempts = 3) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await uploadSingleFileXhr(item, targetPath, onPct);
+      } catch (err) {
+        lastErr = err;
+        const msg = err?.message || String(err || 'Erro de envio');
+        if (attempt < maxAttempts && isTransientUploadError(msg) && !uploadCancelled) {
+          if (onRetry) onRetry(attempt + 1, maxAttempts, msg);
+          await new Promise((r) => setTimeout(r, attempt === 1 ? 1200 : 2500));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr || new Error('Falha ao enviar arquivo');
+  }
+
   async function startModalUpload() {
+    if (uploadInProgress) return;
     if (!pendingUploadFiles.length && !pendingUploadDirs.length) {
       toast('Selecione pelo menos uma foto, arquivo ou pasta primeiro.', 'err');
       return;
@@ -3182,55 +3333,155 @@
       return;
     }
 
-    const progWrap = $('upProgressWrap');
-    const progLbl = $('upProgressLabel');
-    const progPct = $('upProgressPct');
-    const progFill = $('upProgressFill');
-    if (progWrap) progWrap.classList.remove('hidden');
-    $('modalFooter').querySelectorAll('button').forEach((b) => { b.disabled = true; });
+    uploadInProgress = true;
+    uploadCancelled = false;
+    const errBox = $('upErrBox');
+    if (errBox) { errBox.innerHTML = ''; errBox.classList.add('hidden'); }
+    const footerBtns = $('modalFooter')?.querySelectorAll('button') || [];
+    const submitBtn = footerBtns[footerBtns.length - 1];
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '⏳ Enviando...'; }
 
     try {
-      const rawItems = Array.from(pendingUploadFiles);
+      const skipJunk = $('chkSkipSystemJunk') ? !!$('chkSkipSystemJunk').checked : true;
+      const rawItems = skipJunk
+        ? pendingUploadFiles.filter((it) => !isSystemJunkEntry(it?.name || it?.file?.name, it?.relDir || ''))
+        : Array.from(pendingUploadFiles);
       const ensuredDirs = new Set();
+
       if (sub) {
-        if (progLbl) progLbl.textContent = `Criando pasta "${sub}"...`;
+        setUploadStage({ active: true, spinning: true, pct: 3, tone: 'ok', title: `📁 Criando pasta "${sub}"...`, detail: `Destino: ${dest}` });
         dest = await ensureRelativePathDirs(dest, sub, ensuredDirs);
       }
 
-      for (const relDir of pendingUploadDirs) {
-        if (progLbl) progLbl.textContent = `Preparando pasta "${relDir}"...`;
-        await ensureRelativePathDirs(dest, relDir, ensuredDirs);
-      }
-
-      const uploadedNames = [];
-      for (let i = 0; i < rawItems.length; i++) {
-        const raw = rawItems[i];
-        const rawName = raw?.name || raw?.file?.name || `arquivo_${i + 1}`;
-        if (progLbl) progLbl.textContent = `Preparando ${i + 1} de ${rawItems.length}: ${rawName}`;
-        const item = raw?.blob ? raw : await prepareUploadEntry(raw.file || raw, 'relDir' in raw ? raw.relDir : null);
-        const itemDest = item.relDir ? await ensureRelativePathDirs(dest, item.relDir, ensuredDirs) : dest;
-        await uploadSingleFileXhr(item, itemDest, (frac) => {
-          const pct = Math.min(99, Math.round(((i + frac) / rawItems.length) * 100));
-          if (progLbl) progLbl.textContent = `Enviando ${i + 1} de ${rawItems.length}: ${item.name}`;
-          if (progPct) progPct.textContent = pct + '%';
-          if (progFill) progFill.style.width = pct + '%';
+      const dirsToCreate = skipJunk
+        ? pendingUploadDirs.filter((d) => !isSystemJunkEntry(d, d))
+        : pendingUploadDirs;
+      for (let dIdx = 0; dIdx < dirsToCreate.length; dIdx++) {
+        if (uploadCancelled) break;
+        const relDir = dirsToCreate[dIdx];
+        const pct = rawItems.length ? 4 + Math.round(((dIdx + 1) / Math.max(1, dirsToCreate.length)) * 8) : Math.round(((dIdx + 1) / Math.max(1, dirsToCreate.length)) * 100);
+        setUploadStage({
+          active: true, spinning: true, pct, tone: 'ok',
+          title: `📁 Criando estrutura de pastas (${dIdx + 1}/${dirsToCreate.length})...`,
+          detail: relDir
         });
-        uploadedNames.push(item.name);
+        try {
+          await ensureRelativePathDirs(dest, relDir, ensuredDirs);
+        } catch (errDir) {
+          console.warn('Falha ao criar subpasta:', relDir, errDir);
+        }
       }
 
-      if (progPct) progPct.textContent = '100%';
-      if (progFill) progFill.style.width = '100%';
+      const totalBytes = rawItems.reduce((acc, f) => acc + Number(f?.size || f?.file?.size || 0), 0);
+      let uploadedBytes = 0;
+      const uploadedNames = [];
+      const failedItems = [];
+      const failedReasons = [];
+
+      for (let i = 0; i < rawItems.length; i++) {
+        if (uploadCancelled) break;
+        const raw = rawItems[i];
+        const fileName = raw?.name || raw?.file?.name || `arquivo_${i + 1}`;
+        const fileSize = Number(raw?.size || raw?.file?.size || 0);
+        const relDir = raw?.relDir || '';
+        const baseFrac = totalBytes > 0 ? (uploadedBytes / totalBytes) : (i / Math.max(1, rawItems.length));
+        const pctBase = 12 + baseFrac * 86;
+
+        setUploadStage({
+          active: true, spinning: true, pct: pctBase, tone: 'ok',
+          title: `⬆️ Enviando ${i + 1} de ${rawItems.length}: ${fileName}`,
+          detail: `${relDir ? 'Pasta: ' + relDir + ' • ' : ''}${formatBytes(uploadedBytes)} / ${formatBytes(totalBytes)} • ✅ ${uploadedNames.length}${failedReasons.length ? ' • ⚠️ ' + failedReasons.length : ''}`
+        });
+
+        try {
+          const itemDest = relDir ? await ensureRelativePathDirs(dest, relDir, ensuredDirs) : dest;
+          await uploadSingleFileWithRetry(
+            raw,
+            itemDest,
+            (frac) => {
+              const curLoaded = uploadedBytes + fileSize * frac;
+              const totFrac = totalBytes > 0 ? (curLoaded / totalBytes) : ((i + frac) / Math.max(1, rawItems.length));
+              const pct = Math.min(99, 12 + totFrac * 87);
+              if ($('upProgressPct')) $('upProgressPct').textContent = Math.round(pct) + '%';
+              if ($('upProgressFill')) $('upProgressFill').style.width = pct + '%';
+            },
+            (nextTry, maxTry) => {
+              setUploadStage({
+                active: true, spinning: true, tone: 'warn',
+                title: `🔄 Oscilação de rede — tentando novamente (${nextTry}/${maxTry})`,
+                detail: `${fileName} • Aguardando servidor QNAP...`
+              });
+            }
+          );
+          uploadedNames.push(fileName);
+        } catch (err) {
+          failedItems.push(raw);
+          failedReasons.push(`${relDir ? relDir + '/' : ''}${fileName}: ${err?.message || 'erro ao enviar'}`);
+        }
+        uploadedBytes += fileSize;
+      }
+
+      if (uploadCancelled) {
+        setUploadStage({
+          active: true, spinning: false, tone: 'warn',
+          title: `⚠️ Envio cancelado (${uploadedNames.length} enviado(s))`,
+          detail: 'Os arquivos já enviados foram mantidos no QNAP.'
+        });
+        toast(`Envio cancelado (${uploadedNames.length} enviado(s)).`, 'info');
+        if (uploadedNames.length) navigateTo(dest);
+        return;
+      }
+
+      if (failedItems.length > 0) {
+        pendingUploadFiles = failedItems;
+        pendingUploadDirs = [];
+        renderPendingUploadQueue();
+        setUploadStage({
+          active: true, spinning: false, pct: 100, tone: 'err',
+          title: `⚠️ ${uploadedNames.length} enviado(s), ${failedItems.length} falha(s)`,
+          detail: 'Os arquivos que deram certo já estão salvos no QNAP. Você pode reenviar somente os que falharam.'
+        });
+        if (errBox) {
+          errBox.innerHTML = failedReasons.slice(0, 30).map((msg) => `<div>• ${escapeHtml(msg)}</div>`).join('');
+          errBox.classList.remove('hidden');
+        }
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = `🔄 Reenviar Somente os ${failedItems.length} que Falharam`;
+        }
+        loadDirectory(dest);
+        return;
+      }
+
+      setUploadStage({
+        active: true, spinning: false, pct: 100, tone: 'ok',
+        title: '✅ Transferência concluída!',
+        detail: `${uploadedNames.length} arquivo(s) enviados para ${dest}`
+      });
       const msg = uploadedNames.length
         ? `${uploadedNames.length} arquivo(s) enviado(s) para ${dest}!`
-        : `${pendingUploadDirs.length} pasta(s) criada(s) em ${dest}!`;
+        : `${dirsToCreate.length} pasta(s) criada(s) em ${dest}!`;
       toast(msg, 'ok');
       pendingUploadFiles = [];
       pendingUploadDirs = [];
+      pendingSkippedJunkCount = 0;
       closeModal();
       navigateTo(dest);
     } catch (err) {
+      setUploadStage({
+        active: true, spinning: false, tone: 'err',
+        title: '❌ Erro durante o envio',
+        detail: err?.message || 'Erro inesperado'
+      });
       toast(err.message, 'err');
-      $('modalFooter').querySelectorAll('button').forEach((b) => { b.disabled = false; });
+      if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '⬆️ Enviar para o QNAP'; }
+    } finally {
+      uploadInProgress = false;
+      uploadCancelled = false;
+      if (submitBtn && submitBtn.textContent === '⏳ Enviando...') {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '⬆️ Enviar para o QNAP';
+      }
     }
   }
 
@@ -6261,12 +6512,56 @@
           await handleFileUpload(picked, pasteDest);
           return;
         }
-        const entries = inputEl === $('folderUploadInput')
-          ? picked.map((f) => ({ file: f, name: f.name, size: Number(f.size || 0), relDir: getFileRelDir(f) }))
-          : await prepareUploadEntries(picked);
+        if ($('modalBackdrop').classList.contains('hidden') || !$('upDestFolder')) {
+          openUploadModal(pendingUploadFiles, pendingUploadDirs);
+        }
+        const skipJunk = $('chkSkipSystemJunk') ? !!$('chkSkipSystemJunk').checked : true;
+        const submitBtn = $('modalFooter')?.querySelectorAll('button')?.[1];
+        if (submitBtn) submitBtn.disabled = true;
+
+        setUploadStage({
+          active: true, spinning: true, pct: 4, tone: 'ok',
+          title: `🔍 Pré-processando ${picked.length} item(ns)...`,
+          detail: 'Lendo estrutura de pastas e verificando arquivos (não feche esta janela)...'
+        });
+        await yieldUi();
+
+        const cleanEntries = [];
         const dirsSet = new Set();
-        entries.forEach((p) => { if (p.relDir) addCumulativeDirs(p.relDir, dirsSet); });
-        appendPendingUploadFiles(entries, Array.from(dirsSet).sort((a, b) => a.split('/').length - b.split('/').length));
+        let skipped = 0;
+        let lastUi = 0;
+        for (let i = 0; i < picked.length; i++) {
+          const f = picked[i];
+          const relDir = inputEl === $('folderUploadInput') ? getFileRelDir(f) : '';
+          if (skipJunk && isSystemJunkEntry(f.name, relDir)) {
+            skipped++;
+          } else {
+            cleanEntries.push({ file: f, name: f.name, size: Number(f.size || 0), relDir });
+            if (relDir) addCumulativeDirs(relDir, dirsSet);
+          }
+          if (i % 35 === 34 || i === picked.length - 1) {
+            const now = Date.now();
+            if (now - lastUi > 80 || i === picked.length - 1) {
+              lastUi = now;
+              const pct = 5 + Math.round(((i + 1) / picked.length) * 90);
+              setUploadStage({
+                active: true, spinning: true, pct, tone: 'ok',
+                title: `🔍 Pré-processando (${i + 1} / ${picked.length})...`,
+                detail: `${cleanEntries.length} arquivo(s) válido(s)` + (skipped ? ` • ${skipped} oculto(s) ignorado(s)` : '') + ` • ${f.name}`
+              });
+            }
+            await yieldUi();
+          }
+        }
+        pendingSkippedJunkCount += skipped;
+        appendPendingUploadFiles(cleanEntries, Array.from(dirsSet).sort((a, b) => a.split('/').length - b.split('/').length));
+        const totBytes = pendingUploadFiles.reduce((acc, it) => acc + Number(it.size || 0), 0);
+        setUploadStage({
+          active: true, spinning: false, pct: 100, tone: 'ok',
+          title: `✅ Pronto para enviar: ${pendingUploadFiles.length} arquivo(s) (${formatBytes(totBytes)})`,
+          detail: `${pendingUploadDirs.length} pasta(s)` + (pendingSkippedJunkCount ? ` • ${pendingSkippedJunkCount} oculto(s) do sistema ignorado(s)` : '') + ' • Toque em "Enviar para o QNAP"'
+        });
+        if (submitBtn) submitBtn.disabled = false;
       } finally {
         inputEl.value = '';
       }
