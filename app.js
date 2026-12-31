@@ -37,21 +37,27 @@
     lightbox: { list: [], index: -1, zoomed: false }
   };
 
-  const APP_VERSION = '1.0.25';
+  const APP_VERSION = '1.0.26';
   const APP_RELEASE_NOTES = {
     version: APP_VERSION,
     headline: 'Bem-vindo! Houve atualizações e há novidades no ServLynx.',
-    subtitle: 'Preparamos melhorias importantes para deixar o uso no celular e no computador ainda mais rápido, simples e visual.',
+    subtitle: 'Corrigimos o envio de várias imagens e arquivos individuais pelo celular, com início automático e progresso sempre visível.',
     items: [
-      { ico: '🖼️', title: 'Miniaturas reais de Fotos e PDFs', desc: 'Veja a prévia das suas imagens e da primeira página dos PDFs tanto na Grade quanto na Lista.' },
-      { ico: '📄', title: 'Novo leitor de PDF no celular', desc: 'Abra PDFs com navegação entre páginas, toque para dar zoom, opção de abrir no app nativo ou baixar.' },
-      { ico: '🎵', title: 'Fotos, imagens, vídeos e músicas com 1 toque', desc: 'Visualize e reproduza seus arquivos de mídia direto no app (inclusive na Pasta Particular), sem precisar baixar.' },
-      { ico: '📤', title: 'Envio de pastas mais estável', desc: 'Pré-processamento em tempo real, filtro de arquivos ocultos do sistema e novas tentativas automáticas em falhas.' },
-      { ico: '✨', title: 'Visual Lynx EMS e atualização automática', desc: 'Barra inferior do celular simplificada e verificação automática de novas versões ao abrir o aplicativo.' }
+      { ico: '📸', title: 'Envio de 1 ou 100+ imagens e arquivos no celular', desc: 'Novo seletor nativo (Galeria e Arquivos Individuais) que funciona perfeitamente no Android e iPhone sem travar ou perder a seleção.' },
+      { ico: '⚡', title: 'Envio automático e progresso no topo', desc: 'Assim que você seleciona fotos ou arquivos, o envio começa automaticamente (opcional) com barra e status visíveis logo no topo da tela.' },
+      { ico: '🔒', title: 'Permissão garantida na Pasta Particular', desc: 'Contas particulares agora têm permissão de envio liberada mesmo a partir da tela inicial, sem bloqueios indevidos.' },
+      { ico: '🔋', title: 'Tela ativa durante envios grandes', desc: 'Proteção contra recarregamento automático enquanto a galeria está aberta e WakeLock para manter o envio firme em lotes grandes.' },
+      { ico: '🖼️', title: 'Miniaturas reais de Fotos e PDFs', desc: 'Continue abrindo imagens, vídeos, músicas e PDFs direto no app em 1 toque, tanto na Grade quanto na Lista.' }
     ]
   };
   let swRegRef = null;
   let swReloadPending = false;
+  let filePickerActive = false;
+  window.addEventListener('focus', () => {
+    if (filePickerActive) {
+      setTimeout(() => { filePickerActive = false; }, 1500);
+    }
+  });
 
   function markWhatsNewSeen() {
     try { localStorage.setItem('servlynx_seen_version', APP_VERSION); } catch {}
@@ -108,8 +114,9 @@
     }).catch(() => {});
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (!hadController || swReloadPending) return;
-      if (uploadInProgress) {
-        toast('Nova versão disponível! Recarregue após terminar o envio.', 'info');
+      const modalOpen = Boolean($('modalBackdrop') && !$('modalBackdrop').classList.contains('hidden'));
+      if (uploadInProgress || filePickerActive || pendingUploadFiles.length > 0 || modalOpen) {
+        toast('Nova versão disponível! Recarregue após terminar o que está fazendo.', 'info');
         return;
       }
       swReloadPending = true;
@@ -531,6 +538,8 @@
   function hasAnyWriteAccess() {
     if (!state.user) return false;
     if (state.user.role === 'admin') return true;
+    if (state.privateFolder && state.privateFolder.path) return true;
+    if ((state.user.account_type || 'corporate') === 'personal' && hasPerm('write')) return true;
     if (hasPerm('write') && Array.isArray(state.user.allowed_shares) && state.user.allowed_shares.length > 0) return true;
     const pa = state.user.path_access || {};
     return Object.values(pa).some((m) => m === 'rw');
@@ -944,6 +953,7 @@
       state.privateFolder = res.has_folder ? res.folder : null;
       state.userContactEmail = res.user_contact_email || '';
       updatePrivateFolderButtons();
+      updateToolbarButtons();
       if (state.sharesCache && state.sharesCache.length) {
         renderSidebarShares(state.sharesCache);
       }
@@ -3256,18 +3266,46 @@
     return curr;
   }
 
+  function clearFileUploadInputs() {
+    ['fileUploadInput', 'photoUploadInput', 'cameraUploadInput', 'folderUploadInput'].forEach((id) => {
+      const el = $(id);
+      if (el) { try { el.value = ''; } catch {} }
+    });
+  }
+
+  function syncUploadModalButtons() {
+    const btn = $('btnStartModalUpload');
+    if (!btn || uploadInProgress) return;
+    const n = pendingUploadFiles.length;
+    const d = pendingUploadDirs.length;
+    btn.disabled = false;
+    if (n > 0) {
+      btn.textContent = `⬆️ Enviar ${n} arquivo(s) Agora`;
+    } else if (d > 0) {
+      btn.textContent = `⬆️ Criar ${d} pasta(s) Agora`;
+    } else {
+      btn.textContent = '⬆️ Enviar para o QNAP';
+    }
+  }
+
   function openUploadModal(initialFiles = null, initialDirs = []) {
     if (!canWriteCurrentDir() && !hasAnyWriteAccess()) {
       toast('Sua conta não possui permissão de envio/escrita.', 'err');
       return;
     }
+    const cp = currentPath();
+    const optionsList = buildShareSelectOptions(cp !== '/' && canWriteCurrentDir() ? cp : null);
+    if (optionsList.length === 0 && state.privateFolder?.path && state.privateFolder.locked) {
+      toast('Desbloqueie sua Pasta Particular para enviar arquivos.', 'info');
+      openPrivateFolderEntry();
+      return;
+    }
     pendingUploadFiles = initialFiles ? Array.from(initialFiles) : [];
     pendingUploadDirs = initialDirs ? Array.from(new Set(initialDirs.filter(Boolean))) : [];
     if (!initialFiles) pendingSkippedJunkCount = 0;
-    const cp = currentPath();
-    const optionsList = buildShareSelectOptions(cp !== '/' && canWriteCurrentDir() ? cp : null);
+    const defaultAutoStart = optionsList.length > 0;
 
-    showModal('⬆️ Enviar Arquivos ou Pasta Inteira para o QNAP', `
+    showModal('⬆️ Enviar Fotos, Arquivos ou Pasta para o QNAP', `
       <div class="upload-dest-box">
         <div class="form-group" style="margin-bottom:10px">
           <label for="upDestFolder">Pasta de destino no QNAP</label>
@@ -3287,27 +3325,54 @@
         </div>
       </div>
 
+      <div id="upStageBox" class="up-stage-box hidden">
+        <div class="up-stage-head">
+          <div class="up-stage-left">
+            <span id="upStageSpinner" class="up-spinner"></span>
+            <span id="upStageTitle">Preparando...</span>
+          </div>
+          <span id="upProgressPct" class="up-stage-pct">0%</span>
+        </div>
+        <div id="upStageDetail" class="up-stage-detail"></div>
+        <div class="progress-track"><div class="progress-fill" id="upProgressFill" style="width:2%"></div></div>
+      </div>
+
+      <div id="upErrBox" class="up-err-box hidden"></div>
+
+      <div id="upQueueWrap" class="${(pendingUploadFiles.length || pendingUploadDirs.length) ? '' : 'hidden'}" style="margin-top:10px">
+        <div style="font-weight:600;font-size:12px;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+          <span id="upQueueTitle"></span>
+          <button type="button" id="btnClearUploadQueue" class="up-clear-btn">Limpar fila</button>
+        </div>
+        <div class="upload-queue-list" id="upQueueList"></div>
+      </div>
+
+      <label class="up-auto-check">
+        <input type="checkbox" id="chkAutoStartUpload" ${defaultAutoStart ? 'checked' : ''} />
+        <span>⚡ Iniciar envio automaticamente assim que selecionar</span>
+      </label>
+
       <div id="upInnerDropZone" class="upload-drop-inner">
         📥 Arraste <strong>arquivos</strong> ou uma <strong>pasta inteira</strong> do PC e solte aqui
       </div>
 
       <div class="upload-pick-grid">
-        <button type="button" class="upload-pick-btn primary-pick" id="btnPickFolder">
+        <label class="upload-pick-btn primary-pick" id="btnPickGallery" for="photoUploadInput">
+          <span class="upload-pick-ico">🖼️</span>
+          <span>Fotos e Vídeos (Galeria — 1 ou 100+)</span>
+        </label>
+        <label class="upload-pick-btn" id="btnPickAnyFile" for="fileUploadInput">
+          <span class="upload-pick-ico">📄</span>
+          <span>Arquivos Individuais (1 ou 100+ — fotos, PDFs, músicas)</span>
+        </label>
+        <label class="upload-pick-btn" id="btnPickFolder" for="folderUploadInput">
           <span class="upload-pick-ico">📂</span>
           <span>Pasta Inteira (com subpastas)</span>
-        </button>
-        <button type="button" class="upload-pick-btn" id="btnPickGallery">
-          <span class="upload-pick-ico">🖼️</span>
-          <span>Fotos e Vídeos (Galeria)</span>
-        </button>
-        <button type="button" class="upload-pick-btn" id="btnPickAnyFile">
-          <span class="upload-pick-ico">📄</span>
-          <span>Qualquer Arquivo</span>
-        </button>
-        <button type="button" class="upload-pick-btn" id="btnPickCamera">
+        </label>
+        <label class="upload-pick-btn" id="btnPickCamera" for="cameraUploadInput">
           <span class="upload-pick-ico">📷</span>
           <span>Tirar Foto (Câmera)</span>
-        </button>
+        </label>
       </div>
 
       <details class="wa-sync-box">
@@ -3329,29 +3394,10 @@
         </div>
       </details>
 
-      <div id="upQueueWrap" class="${(pendingUploadFiles.length || pendingUploadDirs.length) ? '' : 'hidden'}" style="margin-top:10px">
-        <div style="font-weight:600;font-size:12px;margin-bottom:6px" id="upQueueTitle"></div>
-        <div class="upload-queue-list" id="upQueueList"></div>
-      </div>
-
       <label class="perm-check" style="margin-top:10px;display:flex;align-items:center;gap:8px;font-size:12px">
         <input type="checkbox" id="chkSkipSystemJunk" checked />
         <span>Ignorar arquivos ocultos/temporários do sistema (ex.: <code>.Android_*</code>, <code>.sys_id.dat</code>, <code>Thumbs.db</code>)</span>
       </label>
-
-      <div id="upStageBox" class="up-stage-box hidden">
-        <div class="up-stage-head">
-          <div class="up-stage-left">
-            <span id="upStageSpinner" class="up-spinner"></span>
-            <span id="upStageTitle">Preparando...</span>
-          </div>
-          <span id="upProgressPct" class="up-stage-pct">0%</span>
-        </div>
-        <div id="upStageDetail" class="up-stage-detail"></div>
-        <div class="progress-track"><div class="progress-fill" id="upProgressFill" style="width:2%"></div></div>
-      </div>
-
-      <div id="upErrBox" class="up-err-box hidden"></div>
     `, [
       {
         text: 'Cancelar',
@@ -3366,6 +3412,7 @@
         }
       },
       {
+        id: 'btnStartModalUpload',
         text: '⬆️ Enviar para o QNAP',
         cls: 'btn-primary',
         onClick: startModalUpload
@@ -3373,10 +3420,32 @@
     ]);
 
     renderPendingUploadQueue();
-    $('btnPickGallery').onclick = () => $('photoUploadInput').click();
-    $('btnPickCamera').onclick = () => $('cameraUploadInput').click();
-    $('btnPickAnyFile').onclick = () => $('fileUploadInput').click();
-    $('btnPickFolder').onclick = () => $('folderUploadInput').click();
+    syncUploadModalButtons();
+    if ($('btnClearUploadQueue')) {
+      $('btnClearUploadQueue').onclick = () => {
+        if (uploadInProgress) return;
+        pendingUploadFiles = [];
+        pendingUploadDirs = [];
+        pendingSkippedJunkCount = 0;
+        clearFileUploadInputs();
+        renderPendingUploadQueue();
+        syncUploadModalButtons();
+        setUploadStage({ active: false });
+      };
+    }
+    const wirePickLabel = (labelId, inputId) => {
+      const lbl = $(labelId);
+      if (!lbl) return;
+      lbl.addEventListener('click', () => {
+        filePickerActive = true;
+        const inp = $(inputId);
+        if (inp) { try { inp.value = ''; } catch {} }
+      });
+    };
+    wirePickLabel('btnPickGallery', 'photoUploadInput');
+    wirePickLabel('btnPickAnyFile', 'fileUploadInput');
+    wirePickLabel('btnPickFolder', 'folderUploadInput');
+    wirePickLabel('btnPickCamera', 'cameraUploadInput');
     $('modalBody').querySelectorAll('[data-up-preset]').forEach((chip) => {
       chip.onclick = () => {
         if ($('upSubfolder')) $('upSubfolder').value = chip.dataset.upPreset;
@@ -3505,6 +3574,7 @@
         renderPendingUploadQueue();
       };
     });
+    syncUploadModalButtons();
   }
 
   function uploadSingleFileXhr(item, targetPath, onPct) {
@@ -3570,10 +3640,16 @@
 
     uploadInProgress = true;
     uploadCancelled = false;
+    let wakeLock = null;
+    try {
+      if ('wakeLock' in navigator && navigator.wakeLock?.request) {
+        wakeLock = await navigator.wakeLock.request('screen');
+      }
+    } catch { wakeLock = null; }
     const errBox = $('upErrBox');
     if (errBox) { errBox.innerHTML = ''; errBox.classList.add('hidden'); }
     const footerBtns = $('modalFooter')?.querySelectorAll('button') || [];
-    const submitBtn = footerBtns[footerBtns.length - 1];
+    const submitBtn = $('btnStartModalUpload') || footerBtns[footerBtns.length - 1];
     if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '⏳ Enviando...'; }
 
     try {
@@ -3700,6 +3776,7 @@
       pendingUploadFiles = [];
       pendingUploadDirs = [];
       pendingSkippedJunkCount = 0;
+      clearFileUploadInputs();
       closeModal();
       navigateTo(dest);
     } catch (err) {
@@ -3709,13 +3786,14 @@
         detail: err?.message || 'Erro inesperado'
       });
       toast(err.message, 'err');
-      if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '⬆️ Enviar para o QNAP'; }
+      if (submitBtn) { submitBtn.disabled = false; syncUploadModalButtons(); }
     } finally {
       uploadInProgress = false;
       uploadCancelled = false;
+      if (wakeLock) { try { await wakeLock.release(); } catch {} }
       if (submitBtn && submitBtn.textContent === '⏳ Enviando...') {
         submitBtn.disabled = false;
-        submitBtn.textContent = '⬆️ Enviar para o QNAP';
+        syncUploadModalButtons();
       }
     }
   }
@@ -6470,6 +6548,7 @@
     footer.innerHTML = '';
     buttons.forEach((b) => {
       const btn = document.createElement('button');
+      if (b.id) btn.id = b.id;
       btn.className = b.cls || 'btn-secondary';
       btn.textContent = b.text;
       btn.onclick = b.onClick;
@@ -6741,10 +6820,14 @@
     if ($('btnSendFolderCmd')) {
       $('btnSendFolderCmd').onclick = () => {
         openUploadModal();
+        filePickerActive = true;
+        const fi = $('folderUploadInput');
+        if (fi) { try { fi.value = ''; } catch {} }
         setTimeout(() => $('folderUploadInput')?.click(), 120);
       };
     }
     const onInputPicked = async (e) => {
+      filePickerActive = false;
       const inputEl = e.target;
       const picked = Array.from(inputEl.files || []);
       if (!picked.length) {
@@ -6753,6 +6836,7 @@
       }
       const pasteDest = directPasteTargetDest;
       directPasteTargetDest = null;
+      let submitBtn = null;
       try {
         if (pasteDest) {
           closeModal();
@@ -6762,8 +6846,10 @@
         if ($('modalBackdrop').classList.contains('hidden') || !$('upDestFolder')) {
           openUploadModal(pendingUploadFiles, pendingUploadDirs);
         }
+        const mb = $('modalBody');
+        if (mb) mb.scrollTop = 0;
         const skipJunk = $('chkSkipSystemJunk') ? !!$('chkSkipSystemJunk').checked : true;
-        const submitBtn = $('modalFooter')?.querySelectorAll('button')?.[1];
+        submitBtn = $('btnStartModalUpload') || $('modalFooter')?.querySelectorAll('button')?.[1];
         if (submitBtn) submitBtn.disabled = true;
 
         setUploadStage({
@@ -6806,11 +6892,30 @@
         setUploadStage({
           active: true, spinning: false, pct: 100, tone: 'ok',
           title: `✅ Pronto para enviar: ${pendingUploadFiles.length} arquivo(s) (${formatBytes(totBytes)})`,
-          detail: `${pendingUploadDirs.length} pasta(s)` + (pendingSkippedJunkCount ? ` • ${pendingSkippedJunkCount} oculto(s) do sistema ignorado(s)` : '') + ' • Toque em "Enviar para o QNAP"'
+          detail: `${pendingUploadDirs.length} pasta(s)` + (pendingSkippedJunkCount ? ` • ${pendingSkippedJunkCount} oculto(s) do sistema ignorado(s)` : '') + ' • Toque em "Enviar"'
         });
-        if (submitBtn) submitBtn.disabled = false;
-      } finally {
-        inputEl.value = '';
+        if (mb) mb.scrollTop = 0;
+        syncUploadModalButtons();
+        if (cleanEntries.length > 0) {
+          toast(`✅ ${cleanEntries.length} arquivo(s) selecionado(s)!`, 'ok');
+        }
+        const autoStart = !!$('chkAutoStartUpload')?.checked;
+        const destVal = $('upDestFolder')?.value || '';
+        if (autoStart && destVal && destVal !== '/' && !uploadInProgress && (pendingUploadFiles.length || pendingUploadDirs.length)) {
+          await startModalUpload();
+        }
+      } catch (err) {
+        const msg = err?.message || 'Erro ao preparar os arquivos selecionados.';
+        setUploadStage({
+          active: true, spinning: false, tone: 'err',
+          title: '❌ Falha ao ler os arquivos',
+          detail: msg
+        });
+        toast(msg, 'err');
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          syncUploadModalButtons();
+        }
       }
     };
     $('fileUploadInput').onchange = onInputPicked;

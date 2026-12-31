@@ -1,5 +1,5 @@
-const CACHE_NAME = 'servlynx-drive-v1.0.25';
-const APP_SHELL = ['./', './index.html', './styles.css?v=1.0.25', './landing.css?v=1.0.25', './app.js?v=1.0.25', './manifest.json', './icon.svg', './lynx-logo-forest.svg', './lynx-mark.png'];
+const CACHE_NAME = 'servlynx-drive-v1.0.26';
+const APP_SHELL = ['./', './index.html', './styles.css?v=1.0.26', './landing.css?v=1.0.26', './app.js?v=1.0.26', './manifest.json', './icon.svg', './lynx-logo-forest.svg', './lynx-mark.png'];
 
 self.addEventListener('message', (event) => {
   if (event.data === 'SKIP_WAITING') {

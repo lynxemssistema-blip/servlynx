@@ -12,8 +12,8 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="lynx-mark.png" type="image/png" />
   <link rel="apple-touch-icon" href="lynx-mark.png" />
-  <link rel="stylesheet" href="styles.css?v=1.0.25" />
-  <link rel="stylesheet" href="landing.css?v=1.0.25" />
+  <link rel="stylesheet" href="styles.css?v=1.0.26" />
+  <link rel="stylesheet" href="landing.css?v=1.0.26" />
 </head>
 <body>
   <!-- ==================== LANDING PAGE OFICIAL SERVLYNX (PADRÃO LYNX EMS) ==================== -->
@@ -499,10 +499,10 @@
       <div class="cmd-group">
         <button id="btnUpload" class="cmd-btn cmd-upload-cta" type="button" title="Enviar fotos, arquivos ou pastas do celular/PC para o QNAP"><span class="cmd-ico">⬆️</span><span class="cmd-lbl">Enviar Pasta / Arquivos</span></button>
         <button id="btnSendFolderCmd" class="cmd-btn" type="button" title="Enviar uma pasta inteira (com todas as subpastas) direto para o QNAP"><span class="cmd-ico">📂</span><span class="cmd-lbl">Enviar Pasta Inteira</span></button>
-        <input type="file" id="fileUploadInput" multiple class="hidden" />
-        <input type="file" id="photoUploadInput" accept="image/*,video/*,audio/*" multiple class="hidden" />
-        <input type="file" id="cameraUploadInput" accept="image/*" capture="environment" class="hidden" />
-        <input type="file" id="folderUploadInput" webkitdirectory directory multiple class="hidden" />
+        <input type="file" id="fileUploadInput" multiple class="sr-file-input" />
+        <input type="file" id="photoUploadInput" accept="image/*,video/*" multiple class="sr-file-input" />
+        <input type="file" id="cameraUploadInput" accept="image/*" capture="environment" class="sr-file-input" />
+        <input type="file" id="folderUploadInput" webkitdirectory directory multiple class="sr-file-input" />
         <button id="btnDownload" class="cmd-btn" type="button" disabled><span class="cmd-ico">⬇️</span><span class="cmd-lbl">Baixar</span></button>
         <button id="btnCompress" class="cmd-btn" type="button" title="Compactar arquivos ou pastas selecionadas diretamente no servidor (.zip / .tar.gz)" disabled><span class="cmd-ico">📦</span><span class="cmd-lbl">Compactar</span></button>
         <button id="btnExtract" class="cmd-btn" type="button" title="Descompactar arquivo diretamente no servidor (.zip, .rar, .7z, .tar.gz)" disabled><span class="cmd-ico">📂</span><span class="cmd-lbl">Descompactar</span></button>
@@ -645,7 +645,7 @@
             <span class="side-ico">🔐</span><span>Alterar Login e Senha</span>
           </button>
           <button class="side-item" id="btnSideCheckUpdate" type="button">
-            <span class="side-ico">🔄</span><span>Atualizar App (v1.0.25)</span>
+            <span class="side-ico">🔄</span><span>Atualizar App (v1.0.26)</span>
           </button>
         </div>
       </aside>
@@ -951,6 +951,6 @@
   <!-- ==================== TOASTS ==================== -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="app.js?v=1.0.25"></script>
+  <script src="app.js?v=1.0.26"></script>
 </body>
 </html>
